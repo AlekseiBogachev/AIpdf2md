@@ -36,11 +36,14 @@ name = "aipdf2md"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "click" },
     { name = "docling" },
     { name = "langchain" },
     { name = "langchain-openai" },
     { name = "langchain-openrouter" },
+    { name = "omegaconf" },
     { name = "pypdfium2" },
+    { name = "python-dotenv" },
 ]
 
 [package.dev-dependencies]
@@ -52,11 +55,14 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "click", specifier = ">=8.5.1" },
     { name = "docling", specifier = ">=2.156.0" },
     { name = "langchain", specifier = ">=1.6.0" },
     { name = "langchain-openai", specifier = ">=1.8.9" },
     { name = "langchain-openrouter", specifier = ">=0.3.0" },
+    { name = "omegaconf", specifier = ">=2.4.0" },
     { name = "pypdfium2", specifier = ">=5.15.2" },
+    { name = "python-dotenv", specifier = ">=1.2.4" },
 ]
 
 [package.metadata.requires-dev]

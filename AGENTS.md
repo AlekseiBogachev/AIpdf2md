@@ -2,6 +2,20 @@
 
 AI agent that parses PDF documents into Markdown text files, later used to build a RAG system. Early stage: `src/aipdf2md/` contains only an empty `__init__.py` — there is no app entrypoint, no tests, and no CI yet.
 
+## Architecture
+
+- `src/aipdf2md/cli.py` — CLI entry point (click). Must stay THIN: interface only,
+  no business logic — implementation always lives in separate modules. This keeps
+  the agent usable both as a standalone utility and as importable modules inside
+  larger multi-agent systems.
+- `src/aipdf2md/tools.py` — agent tools (LangChain `@tool` functions).
+- `src/aipdf2md/prompts.py` — all LLM/VLM prompts. Prompts are written in English only.
+- `src/aipdf2md/agent.py` — agent implementation (LangChain `create_agent`).
+- `src/aipdf2md/config.py` — `config.yaml` loading (omegaconf).
+- `.env` is loaded at startup with `override=True` (existing env vars are overwritten).
+- pypdf may be added ONLY if a needed operation is unsupported by docling/pypdfium2;
+  such additions must be explicitly reported.
+
 ## Conventions
 
 - The user may write in any language, but agents must ALWAYS think/reason in English.
