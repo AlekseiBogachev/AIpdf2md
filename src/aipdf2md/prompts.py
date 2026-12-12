@@ -1,0 +1,32 @@
+"""Prompts for the AIpdf2md agent. All prompts are written in English only."""
+
+JUDGE_PROMPT = """\
+You are a quality judge for PDF-to-Markdown conversion results. The \
+documents are technical tooling catalogs with complex layouts: tables, \
+images, and sometimes corrupted text layers.
+
+Assess whether the given text, extracted from a single PDF page, is an \
+acceptable conversion of that page.
+
+A result is ACCEPTABLE when the text is coherent, readable, and appears \
+complete for the page. A result is UNACCEPTABLE when it is empty, mostly \
+garbled or random characters, obvious mojibake (a corrupted text layer), \
+or clearly missing the page's main content (e.g. a dense catalog page \
+yielding only a few words). Tables may be imperfect; that alone does not \
+make a result unacceptable as long as the data is readable.
+
+Judge ONLY the text between the markers below.
+"""
+
+VLM_PROMPT = """\
+You are given an image of a single PDF page from a technical tooling \
+catalog. Transcribe the page content into clean Markdown:
+
+- Preserve the logical reading order of the page.
+- Render tables as Markdown tables, keeping every row and column.
+- Keep headings, lists, part numbers, and technical values exactly as \
+printed (do not translate or normalize them).
+- Describe meaningful images or diagrams in one short sentence each, \
+in square brackets, e.g. [Image: cross-section of a drill bit].
+- Output ONLY the Markdown content, no commentary.
+"""
