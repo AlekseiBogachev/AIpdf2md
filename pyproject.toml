@@ -1,0 +1,23 @@
+[project]
+name = "AIpdf2md"
+version = "0.1.0"
+description = "A small AI agent that converts PDF files into Markdown format for subsequent use in RAG systems."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "docling>=2.156.0",
+    "langchain>=1.6.0",
+    "langchain-openai>=1.8.9",
+    "langchain-openrouter>=0.3.0",
+    "pypdfium2>=5.15.2",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.1,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "ipywidgets>=8.1.9",
+    "jupyterlab>=4.6.7",
+]
