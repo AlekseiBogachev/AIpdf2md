@@ -18,53 +18,44 @@ first acceptable result:
 The package is importable: the CLI is a thin wrapper, so every module can be
 reused as a building block of a larger multi-agent system.
 
-The two run modes use different orchestration strategies:
-
-- **Whole document** — a deterministic Python pipeline: the page loop, the
-  triage chain, result assembly and saving run in code. The LLM is used only
-  as a *quality judge* (a single structured-output call per attempt) and as
-  the VLM fallback. This keeps long documents reliable: no growing agent
-  context, no graph step limits.
-- **Single page** (`--page N`) — an autonomous LangChain agent
-  (`create_agent`) that runs the same triage chain by itself using the tools
-  below.
+All conversions — a single page, a page range, or a whole document — run
+through one deterministic Python pipeline: the page loop, the triage chain,
+result assembly and saving are code, not an LLM dialog. The LLM is used only
+as a *quality judge* (a single structured-output call per attempt) and as
+the VLM fallback. This keeps long documents reliable: no growing agent
+context, no graph step limits. Each page is appended to the output file
+immediately, so an interrupted run never loses finished work. A tqdm
+progress bar and expert status narration show the pipeline's decisions in
+real time; every step is also written to a log file under `logs/`.
 
 ```mermaid
 flowchart TD
-    A[PDF path, optional --page N] --> B{inspect_pdf}
-    B -->|missing / 0 pages / bad page| ERR[Report error and stop]
-    B -->|valid| MODE{Whole document?}
-
-    MODE -->|no| AG["Autonomous agent (create_agent)"]
-    AG --> AGT[Triage chain via tools]
-    AGT --> SAVE1[save_markdown]
-    SAVE1 --> REP[Report path + method]
-
-    MODE -->|yes| LOOP["Python loop: for page 1..N"]
+    A["PDF path, optional --start / --end"] --> B{inspect_pdf}
+    B -->|missing / 0 pages / bad range| ERR[Report error and stop]
+    B -->|valid| LOOP["tqdm loop: for page start..end"]
     LOOP --> T1["parse_page_docling (no OCR)"]
     T1 --> J1{LLM judge}
-    J1 -->|acceptable| COL[Collect page]
+    J1 -->|acceptable| SAVE["Append page to output file"]
     J1 -->|unacceptable| T2["parse_page_docling (OCR)"]
     T2 --> J2{LLM judge}
-    J2 -->|acceptable| COL
+    J2 -->|acceptable| SAVE
     J2 -->|unacceptable| T3[vlm_transcribe_page]
-    T3 --> COL
-    COL --> MORE{More pages?}
+    T3 --> SAVE
+    SAVE --> MORE{More pages?}
     MORE -->|yes| LOOP
-    MORE -->|no| ASM["Assemble: ## Page N headings"]
-    ASM --> SAVE2[save_markdown]
-    SAVE2 --> REP
+    MORE -->|no| REP[Report path + method per page]
 ```
 
 | Module | Responsibility |
 |---|---|
 | `aipdf2md.cli` | Thin click CLI; entry point only, no business logic. |
-| `aipdf2md.agent` | Orchestration: `run()` entry point, deterministic `convert_document` / `convert_page` pipeline, LLM quality judge, and the single-page `create_agent` assembly. |
-| `aipdf2md.tools` | LangChain `@tool` functions available to the agent and the pipeline. |
+| `aipdf2md.agent` | Orchestration: `run()` entry point, deterministic `convert_document` / `convert_page` pipeline, LLM quality judge, tqdm progress and status narration. |
+| `aipdf2md.tools` | LangChain `@tool` functions used by the pipeline; importable for multi-agent systems. |
 | `aipdf2md.prompts` | All LLM/VLM/judge prompts (English only). |
 | `aipdf2md.config` | `config.yaml` and `.env` loading (omegaconf + dotenv). |
+| `aipdf2md.log` | Logging setup: timestamped rotating log files under `logs/`. |
 
-### Agent tools
+### Tools
 
 | Tool | Description |
 |---|---|
@@ -117,7 +108,24 @@ vlm:                   # the vision model used for the last-resort fallback
 
 ocr:
   dpi: 300             # rasterization resolution used by docling OCR
+
+judge:
+  max_chars: 8000      # truncation limit for texts sent to the quality
+                       # judge; 0 disables truncation
+
+logging:
+  level: INFO          # log level for the log file
+  dir: logs            # directory for timestamped log files
 ```
+
+### Logging
+
+Every run creates a timestamped log file under `logs/`
+(e.g. `logs/2026_12_13T01_30_00-aipdf2md.log`, rotated at 10 MB × 5
+backups). It records every tool call, every LLM judge verdict and VLM
+request, and the final report. Set `logging.level: DEBUG` in `config.yaml`
+to also capture full judge prompts and converted page texts. The console
+shows only the tqdm progress bar, status narration, and warnings.
 
 ## Usage
 
@@ -127,25 +135,38 @@ Convert a whole document (per-page triage, results combined into one file):
 uv run aipdf2md data/raw/stratec-gesac-razvertki-2025.pdf
 ```
 
-Convert a single page (1-based numbering):
+Convert a page range (1-based, inclusive):
 
 ```sh
-uv run aipdf2md data/raw/stratec-gesac-razvertki-2025.pdf --page 5
+uv run aipdf2md data/raw/stratec-gesac-razvertki-2025.pdf --start 3 --end 5
 ```
+
+Convert a single page (a range of one):
+
+```sh
+uv run aipdf2md data/raw/stratec-gesac-razvertki-2025.pdf --start 5 --end 5
+```
+
+`--start` and `--end` may be used independently: only `--start 10` converts
+from page 10 to the end, only `--end 10` converts pages 1-10.
 
 Output goes to `data/processed/`:
 
 - whole document → `data/processed/<name>.md`
+- page range → `data/processed/<name>_pages_<S>-<E>.md`
 - single page → `data/processed/<name>_page_<N>.md`
 
-The agent prints where the file was saved and which conversion method was
-used for each page (docling, docling+OCR, or VLM).
+Each page is appended to the output file right after conversion, so an
+interrupted run keeps all finished pages. A tqdm progress bar and status
+narration (in English) show the triage decisions live; the final report
+lists the output path and the conversion method used per page (docling,
+docling+OCR, or VLM).
 
 ## Repository layout
 
 ```
 AIpdf2md/
-├── src/aipdf2md/       # the package: cli, agent, tools, prompts, config
+├── src/aipdf2md/       # the package: cli, agent, tools, prompts, config, log
 ├── data/
 │   ├── raw/            # source PDFs (gitignored)
 │   ├── interim/        # intermediate files (gitignored)

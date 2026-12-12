@@ -44,6 +44,7 @@ dependencies = [
     { name = "omegaconf" },
     { name = "pypdfium2" },
     { name = "python-dotenv" },
+    { name = "tqdm" },
 ]
 
 [package.dev-dependencies]
@@ -63,6 +64,7 @@ requires-dist = [
     { name = "omegaconf", specifier = ">=2.4.0" },
     { name = "pypdfium2", specifier = ">=5.15.2" },
     { name = "python-dotenv", specifier = ">=1.2.4" },
+    { name = "tqdm", specifier = ">=4.70.1" },
 ]
 
 [package.metadata.requires-dev]

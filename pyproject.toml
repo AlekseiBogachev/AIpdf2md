@@ -13,6 +13,7 @@ dependencies = [
     "omegaconf>=2.4.0",
     "pypdfium2>=5.15.2",
     "python-dotenv>=1.2.4",
+    "tqdm>=4.70.1",
 ]
 
 [project.scripts]

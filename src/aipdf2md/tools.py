@@ -7,6 +7,7 @@ third-party imports (docling, pypdfium2) are deferred to first use.
 import base64
 import io
 import json
+import logging
 from pathlib import Path
 
 from langchain_core.messages import HumanMessage
@@ -15,6 +16,8 @@ from omegaconf import DictConfig
 
 from aipdf2md.config import load_config
 from aipdf2md.prompts import VLM_PROMPT
+
+logger = logging.getLogger(__name__)
 
 _CONFIG: DictConfig | None = None
 _CONVERTERS: dict[bool, object] = {}
@@ -81,8 +84,10 @@ def inspect_pdf(pdf_path: str) -> str:
         JSON string with keys ``exists``, ``page_count`` and optionally
         ``error``.
     """
+    logger.info("inspect_pdf called: pdf_path=%s", pdf_path)
     path = Path(pdf_path)
     if not path.is_file():
+        logger.warning("inspect_pdf: file not found: %s", pdf_path)
         return json.dumps({"exists": False, "page_count": 0})
     import pypdfium2 as pdfium
 
@@ -90,7 +95,9 @@ def inspect_pdf(pdf_path: str) -> str:
         with pdfium.PdfDocument(str(path)) as pdf:
             page_count = len(pdf)
     except Exception as exc:  # noqa: BLE001 - surfaced to the agent as-is
+        logger.exception("inspect_pdf: failed to read %s", pdf_path)
         return json.dumps({"exists": True, "page_count": 0, "error": str(exc)})
+    logger.info("inspect_pdf: %s has %d pages", pdf_path, page_count)
     return json.dumps({"exists": True, "page_count": page_count})
 
 
@@ -113,12 +120,27 @@ def parse_page_docling(pdf_path: str, page: int, use_ocr: bool) -> str:
         The page content in Markdown, or an error message starting with
         ``ERROR:``.
     """
+    logger.info(
+        "parse_page_docling called: pdf_path=%s page=%d use_ocr=%s",
+        pdf_path,
+        page,
+        use_ocr,
+    )
     converter = _get_converter(use_ocr)
     try:
         result = converter.convert(str(pdf_path), page_range=(page, page))
     except Exception as exc:  # noqa: BLE001 - surfaced to the agent as-is
+        logger.exception("parse_page_docling failed on page %d", page)
         return f"ERROR: docling failed on page {page}: {exc}"
-    return result.document.export_to_markdown()
+    text = result.document.export_to_markdown()
+    logger.info(
+        "parse_page_docling: page %d -> %d characters (use_ocr=%s)",
+        page,
+        len(text),
+        use_ocr,
+    )
+    logger.debug("parse_page_docling page %d output:\n%s", page, text)
+    return text
 
 
 @tool
@@ -141,6 +163,9 @@ def vlm_transcribe_page(pdf_path: str, page: int) -> str:
         The transcribed Markdown, or an error message starting with
         ``ERROR:``.
     """
+    logger.info(
+        "vlm_transcribe_page called: pdf_path=%s page=%d", pdf_path, page
+    )
     import pypdfium2 as pdfium
 
     cfg = _cfg()
@@ -149,6 +174,7 @@ def vlm_transcribe_page(pdf_path: str, page: int) -> str:
             bitmap = pdf[page - 1].render(scale=cfg.vlm.dpi / 72)
             image = bitmap.to_pil()
     except Exception as exc:  # noqa: BLE001 - surfaced to the agent as-is
+        logger.exception("vlm_transcribe_page: render failed on page %d", page)
         return f"ERROR: failed to render page {page}: {exc}"
 
     buffer = io.BytesIO()
@@ -171,34 +197,61 @@ def vlm_transcribe_page(pdf_path: str, page: int) -> str:
             {"type": "image_url", "image_url": {"url": data_url}},
         ]
     )
+    logger.info(
+        "vlm_transcribe_page: sending page %d to VLM model=%s dpi=%s",
+        page,
+        cfg.vlm.model,
+        cfg.vlm.dpi,
+    )
     try:
         response = vlm.invoke([message])
     except Exception as exc:  # noqa: BLE001 - surfaced to the agent as-is
+        logger.exception(
+            "vlm_transcribe_page: VLM request failed page %d", page
+        )
         return f"ERROR: VLM request failed for page {page}: {exc}"
-    return str(response.content).strip()
+    text = str(response.content).strip()
+    logger.info(
+        "vlm_transcribe_page: page %d -> %d characters", page, len(text)
+    )
+    logger.debug("vlm_transcribe_page page %d output:\n%s", page, text)
+    return text
 
 
 @tool
-def make_output_path(pdf_path: str, page: int | None = None) -> str:
+def make_output_path(
+    pdf_path: str,
+    start: int | None = None,
+    end: int | None = None,
+) -> str:
     """Build the default Markdown output path for a PDF file.
 
     Parameters
     ----------
     pdf_path : str
         Path to the source PDF file.
-    page : int | None, optional
-        1-based page number when converting a single page, otherwise None.
+    start : int | None, optional
+        1-based first page of the converted range, if not the whole document.
+    end : int | None, optional
+        1-based last page of the converted range, if not the whole document.
 
     Returns
     -------
     str
         Path under ``data/processed/`` relative to the project root:
         ``<stem>.md`` for a whole document, ``<stem>_page_<N>.md`` for a
-        single page.
+        single page and ``<stem>_pages_<S>-<E>.md`` for a page range.
     """
     stem = Path(pdf_path).stem
-    name = f"{stem}.md" if page is None else f"{stem}_page_{page}.md"
-    return str(Path("data") / "processed" / name)
+    if start is None and end is None:
+        name = f"{stem}.md"
+    elif start == end:
+        name = f"{stem}_page_{start}.md"
+    else:
+        name = f"{stem}_pages_{start}-{end}.md"
+    output = Path("data") / "processed" / name
+    logger.info("make_output_path: %s -> %s", pdf_path, output)
+    return str(output)
 
 
 @tool
@@ -226,6 +279,12 @@ def save_markdown(text: str, output_path: str, append: bool = False) -> str:
         fh.write(text)
         if not text.endswith("\n"):
             fh.write("\n")
+    logger.info(
+        "save_markdown: wrote %d characters to %s (mode=%s)",
+        len(text),
+        path,
+        mode,
+    )
     return f"Saved {len(text)} characters to {path}"
 
 

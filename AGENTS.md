@@ -10,8 +10,10 @@ AI agent that parses PDF documents into Markdown text files, later used to build
   larger multi-agent systems.
 - `src/aipdf2md/tools.py` — agent tools (LangChain `@tool` functions).
 - `src/aipdf2md/prompts.py` — all LLM/VLM prompts. Prompts are written in English only.
-- `src/aipdf2md/agent.py` — agent implementation (LangChain `create_agent`).
+- `src/aipdf2md/agent.py` — deterministic conversion pipeline orchestration
+  (page loop, quality triage, LLM judge) with tqdm progress and status narration.
 - `src/aipdf2md/config.py` — `config.yaml` loading (omegaconf).
+- `src/aipdf2md/log.py` — logging setup (module `logging`, files under `logs/`).
 - `.env` is loaded at startup with `override=True` (existing env vars are overwritten).
 - pypdf may be added ONLY if a needed operation is unsupported by docling/pypdfium2;
   such additions must be explicitly reported.

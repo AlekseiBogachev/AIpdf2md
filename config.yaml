@@ -13,3 +13,10 @@ vlm:
 
 ocr:
   dpi: 300
+
+judge:
+  max_chars: 8000
+
+logging:
+  level: INFO
+  dir: logs

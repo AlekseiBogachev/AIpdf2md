@@ -1,24 +1,24 @@
-"""Agent implementation and deterministic orchestration for AIpdf2md.
+"""Deterministic conversion pipeline orchestration for AIpdf2md.
 
-Whole-document conversion is orchestrated deterministically: a Python loop
-walks the pages, an LLM judge assesses conversion quality, and the triage
-chain (docling -> docling+OCR -> VLM) runs in code. Single-page conversion
-is handled by an autonomous LangChain agent.
+The page loop, quality triage chain (docling -> docling+OCR -> VLM),
+result assembly and saving all run in code. The LLM is used only as a
+quality judge (structured output) and as the VLM transcription fallback.
+Progress is shown with a tqdm bar and expert status narration.
 """
 
 import json
+import logging
 from pathlib import Path
 
-from langchain.agents import create_agent
 from langchain_openrouter import ChatOpenRouter
-from langgraph.errors import GraphRecursionError
 from omegaconf import DictConfig
 from pydantic import BaseModel, Field
+from tqdm import tqdm
 
 from aipdf2md.config import load_config, load_env
-from aipdf2md.prompts import JUDGE_PROMPT, SYSTEM_PROMPT
+from aipdf2md.log import setup_logging
+from aipdf2md.prompts import JUDGE_PROMPT
 from aipdf2md.tools import (
-    ALL_TOOLS,
     inspect_pdf,
     make_output_path,
     parse_page_docling,
@@ -26,8 +26,7 @@ from aipdf2md.tools import (
     vlm_transcribe_page,
 )
 
-_JUDGE_MAX_CHARS = 8000
-_AGENT_RECURSION_LIMIT = 50
+logger = logging.getLogger(__name__)
 
 
 class QualityAssessment(BaseModel):
@@ -39,31 +38,16 @@ class QualityAssessment(BaseModel):
     reason: str = Field(description="Brief justification of the verdict.")
 
 
-def build_agent(config: DictConfig | None = None):
-    """Build the single-page PDF-to-Markdown conversion agent.
+def _narrate(message: str) -> None:
+    """Emit a user-facing status line and mirror it into the log.
 
     Parameters
     ----------
-    config : DictConfig | None, optional
-        Agent configuration. When omitted, it is loaded from
-        ``config.yaml``.
-
-    Returns
-    -------
-    langgraph.graph.state.CompiledStateGraph
-        The compiled agent graph.
+    message : str
+        The status line to show above the progress bar and to log.
     """
-    cfg = config if config is not None else load_config()
-    model = ChatOpenRouter(
-        model=cfg.agent.model,
-        temperature=cfg.agent.temperature,
-        base_url=cfg.base_url,
-    )
-    return create_agent(
-        model=model,
-        tools=ALL_TOOLS,
-        system_prompt=SYSTEM_PROMPT,
-    )
+    tqdm.write(message)
+    logger.info(message)
 
 
 def judge_quality(
@@ -73,9 +57,10 @@ def judge_quality(
 ) -> QualityAssessment:
     """Assess the quality of a converted page with an LLM judge.
 
-    The judge is a single structured-output call: it receives (a possibly
-    truncated) page text and returns an accept/reject verdict. Judge
-    failures are treated as "unacceptable" so the triage chain escalates.
+    The judge is a single structured-output call. Texts longer than
+    ``judge.max_chars`` from the configuration are truncated symmetrically
+    (head + tail); ``max_chars: 0`` disables truncation. Judge failures
+    are treated as "unacceptable" so the triage chain escalates.
 
     Parameters
     ----------
@@ -93,40 +78,56 @@ def judge_quality(
         The verdict with a brief justification.
     """
     cfg = config if config is not None else load_config()
+    max_chars = int(cfg.judge.max_chars)
     excerpt = text
-    if len(excerpt) > _JUDGE_MAX_CHARS:
-        half = _JUDGE_MAX_CHARS // 2
+    if 0 < max_chars < len(excerpt):
+        half = max_chars // 2
         excerpt = excerpt[:half] + "\n...\n" + excerpt[-half:]
     prompt = f"{JUDGE_PROMPT}\n\nPage number: {page}\n---\n{excerpt}\n---"
+    logger.debug("judge prompt for page %d:\n%s", page, prompt)
     judge = ChatOpenRouter(
         model=cfg.agent.model,
         temperature=cfg.agent.temperature,
         base_url=cfg.base_url,
     ).with_structured_output(QualityAssessment)
     try:
-        return judge.invoke(prompt)
+        verdict = judge.invoke(prompt)
     except Exception as exc:  # noqa: BLE001 - escalate on any judge failure
+        logger.exception("judge call failed for page %d", page)
         return QualityAssessment(
             acceptable=False, reason=f"judge call failed: {exc}"
         )
+    logger.info(
+        "judge verdict for page %d: acceptable=%s (%s)",
+        page,
+        verdict.acceptable,
+        verdict.reason,
+    )
+    return verdict
 
 
 def convert_page(
     pdf_path: str | Path,
     page: int,
+    position: int,
+    total: int,
     config: DictConfig | None = None,
 ) -> tuple[str, str]:
     """Convert one PDF page to Markdown via the deterministic triage chain.
 
     Tries docling, then docling with OCR, then the VLM, keeping the first
-    result the LLM judge accepts.
+    result the LLM judge accepts. Every step is narrated to the user.
 
     Parameters
     ----------
     pdf_path : str | Path
         Path to the PDF file.
     page : int
-        1-based page number.
+        1-based page number in the document.
+    position : int
+        1-based position of the page within the converted range.
+    total : int
+        Number of pages in the converted range (for progress narration).
     config : DictConfig | None, optional
         Agent configuration. When omitted, it is loaded from
         ``config.yaml``.
@@ -140,36 +141,68 @@ def convert_page(
     cfg = config if config is not None else load_config()
     path = str(pdf_path)
 
+    _narrate(
+        f"Page {page} ({position} of {total}) — extracting the embedded "
+        "text layer with docling..."
+    )
     text = parse_page_docling.invoke(
         {"pdf_path": path, "page": page, "use_ocr": False}
     )
-    if judge_quality(text, page, cfg).acceptable:
+    verdict = judge_quality(text, page, cfg)
+    if verdict.acceptable:
+        _narrate(
+            f"Page {page} — docling output accepted ({len(text):,} characters)"
+        )
         return text, "docling"
+    _narrate(
+        f"Page {page} — text layer rejected ({verdict.reason}); "
+        f"escalating to OCR at {cfg.ocr.dpi} DPI"
+    )
 
     text = parse_page_docling.invoke(
         {"pdf_path": path, "page": page, "use_ocr": True}
     )
-    if judge_quality(text, page, cfg).acceptable:
+    verdict = judge_quality(text, page, cfg)
+    if verdict.acceptable:
+        _narrate(
+            f"Page {page} — OCR output accepted ({len(text):,} characters)"
+        )
         return text, "docling+OCR"
+    _narrate(
+        f"Page {page} — OCR output failed the quality check "
+        f"({verdict.reason}); falling back to VLM transcription"
+    )
 
     text = vlm_transcribe_page.invoke({"pdf_path": path, "page": page})
+    if text.startswith("ERROR:"):
+        _narrate(f"Page {page} — VLM transcription failed: {text}")
+    else:
+        _narrate(
+            f"Page {page} — VLM transcription completed "
+            f"({len(text):,} characters)"
+        )
     return text, "VLM"
 
 
 def convert_document(
     pdf_path: str | Path,
+    start: int | None = None,
+    end: int | None = None,
     config: DictConfig | None = None,
 ) -> str:
-    """Convert a whole PDF document to Markdown, page by page.
+    """Convert a PDF document (or a page range of it) to Markdown.
 
-    The page loop, result assembly and saving are deterministic; the LLM
-    is used only to judge conversion quality and (as a fallback) to
-    transcribe pages with the VLM.
+    Pages are processed one by one; each page is appended to the output
+    file immediately, so an unexpected shutdown never loses finished work.
 
     Parameters
     ----------
     pdf_path : str | Path
         Path to the PDF file.
+    start : int | None, optional
+        1-based first page to convert. Defaults to the first page.
+    end : int | None, optional
+        1-based last page to convert. Defaults to the last page.
     config : DictConfig | None, optional
         Agent configuration. When omitted, it is loaded from
         ``config.yaml``.
@@ -189,28 +222,50 @@ def convert_document(
     if page_count == 0:
         return f"Error: the PDF file contains 0 pages: {pdf_path}"
 
+    first = start if start is not None else 1
+    last = end if end is not None else page_count
+    if not (1 <= first <= last <= page_count):
+        return (
+            f"Error: invalid page range {first}-{last} for a "
+            f"{page_count}-page document: {pdf_path}"
+        )
+    whole = first == 1 and last == page_count
+    out_path = make_output_path.invoke(
+        {
+            "pdf_path": str(pdf_path),
+            "start": None if whole else first,
+            "end": None if whole else last,
+        }
+    )
+    logger.info(
+        "converting %s pages %d-%d -> %s", pdf_path, first, last, out_path
+    )
+
     methods: dict[int, str] = {}
-    parts: list[str] = []
-    for page in range(1, page_count + 1):
-        text, method = convert_page(pdf_path, page, cfg)
+    pages = tqdm(range(first, last + 1), desc="Converting pages", unit="page")
+    for page in pages:
+        text, method = convert_page(
+            pdf_path,
+            page,
+            page - first + 1,
+            last - first + 1,
+            cfg,
+        )
         if text.startswith("ERROR:"):
             method = f"{method} (failed)"
             text = f"*{text}*"
         methods[page] = method
-        parts.append(f"## Page {page}\n\n{text}")
-
-    out_path = make_output_path.invoke({"pdf_path": str(pdf_path)})
-    save_markdown.invoke(
-        {
-            "text": "\n\n".join(parts),
-            "output_path": out_path,
-            "append": False,
-        }
-    )
+        save_markdown.invoke(
+            {
+                "text": f"## Page {page}\n\n{text}",
+                "output_path": out_path,
+                "append": page != first,
+            }
+        )
 
     lines = [
-        f"The PDF file `{pdf_path}` ({page_count} pages) has been "
-        "converted to Markdown.",
+        f"The PDF file `{pdf_path}` (pages {first}-{last} of "
+        f"{page_count}) has been converted to Markdown.",
         "",
         f"**Output path:** `{out_path}`",
         "",
@@ -219,45 +274,38 @@ def convert_document(
     lines += [f"- Page {page}: {method}" for page, method in methods.items()]
     failed = [p for p, m in methods.items() if m.endswith("(failed)")]
     if failed:
-        pages = ", ".join(str(p) for p in failed)
-        lines += ["", f"**Failed pages:** {pages}"]
-    return "\n".join(lines)
+        failed_pages = ", ".join(str(p) for p in failed)
+        lines += ["", f"**Failed pages:** {failed_pages}"]
+    report = "\n".join(lines)
+    logger.info("conversion finished:\n%s", report)
+    return report
 
 
-def run(pdf_path: str | Path, page: int | None = None) -> str:
-    """Convert a PDF file (or one page of it) into Markdown.
+def run(
+    pdf_path: str | Path,
+    start: int | None = None,
+    end: int | None = None,
+) -> str:
+    """Convert a PDF file (or a page range of it) into Markdown.
 
-    Loads environment variables from ``.env`` (overriding existing ones).
-    Whole-document conversion runs the deterministic pipeline;
-    single-page conversion runs the autonomous agent.
+    Loads environment variables from ``.env`` (overriding existing ones),
+    configures logging, then runs the deterministic conversion pipeline.
 
     Parameters
     ----------
     pdf_path : str | Path
         Path to the PDF file.
-    page : int | None, optional
-        1-based page number. When None, the whole document is converted.
+    start : int | None, optional
+        1-based first page to convert. Defaults to the first page.
+    end : int | None, optional
+        1-based last page to convert. Defaults to the last page.
 
     Returns
     -------
     str
-        A report (whole document) or the agent's final message (one page).
+        A report with the output path and the method used per page.
     """
     load_env()
     cfg = load_config()
-    if page is None:
-        return convert_document(pdf_path, cfg)
-
-    agent = build_agent(cfg)
-    task = f"Convert page {page} of the PDF file into Markdown: {pdf_path}"
-    try:
-        result = agent.invoke(
-            {"messages": [{"role": "user", "content": task}]},
-            {"recursion_limit": _AGENT_RECURSION_LIMIT},
-        )
-    except GraphRecursionError:
-        return (
-            "Error: the agent exceeded its step limit while converting "
-            f"page {page} of {pdf_path}."
-        )
-    return str(result["messages"][-1].content)
+    setup_logging(cfg.logging.level, cfg.logging.dir)
+    return convert_document(pdf_path, start, end, cfg)

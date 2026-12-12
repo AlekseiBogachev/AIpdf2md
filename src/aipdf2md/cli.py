@@ -15,15 +15,22 @@ import click
     type=click.Path(exists=False, path_type=Path),
 )
 @click.option(
-    "--page",
-    "-p",
+    "--start",
+    "-s",
     type=click.IntRange(min=1),
     default=None,
-    help="1-based page number to convert. Omit to convert the whole document.",
+    help="1-based first page to convert. Defaults to the first page.",
 )
-def cli(pdf_path: Path, page: int | None) -> None:
-    """Convert PDF_PATH into a Markdown file using the AI agent."""
+@click.option(
+    "--end",
+    "-e",
+    type=click.IntRange(min=1),
+    default=None,
+    help="1-based last page to convert. Defaults to the last page.",
+)
+def cli(pdf_path: Path, start: int | None, end: int | None) -> None:
+    """Convert PDF_PATH (or a page range of it) into Markdown."""
     from aipdf2md.agent import run
 
-    answer = run(pdf_path, page)
-    click.echo(answer)
+    report = run(pdf_path, start, end)
+    click.echo(report)
