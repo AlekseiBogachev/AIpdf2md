@@ -19,42 +19,101 @@ The package is importable: the CLI is a thin wrapper, so every module can be
 reused as a building block of a larger multi-agent system.
 
 All conversions — a single page, a page range, a whole document, or a
-batch of documents — run through one deterministic Python pipeline: the
-file queue and page loop, the triage chain, result assembly and saving are
-code, not an LLM dialog. The LLM is used only
-as a *quality judge* (a single structured-output call per attempt) and as
-the VLM fallback. This keeps long documents reliable: no growing agent
-context, no graph step limits. Each page is appended to the output file
-immediately, so an interrupted run never loses finished work. A tqdm
-progress bar and expert status narration show the pipeline's decisions in
-real time; every step is also written to a log file under `logs/`.
+batch of documents — run through one **LangGraph `StateGraph` pipeline**:
+the file queue, the page loop and the triage chain are graph nodes, and
+the LLM is used only as a *quality judge* (a single structured-output call
+per attempt) and as the VLM fallback. The graph state is **checkpointed
+between nodes** with `SqliteSaver`, so a crashed run resumes from the last
+checkpoint (see [Checkpoints & resume](#checkpoints--resume)). Each page
+is appended to the output file right after conversion — an interrupted run
+never loses finished work. A tqdm progress bar and expert status narration
+show the pipeline's decisions in real time; every step is also written to
+a log file under `logs/`.
 
 ```mermaid
 flowchart TD
-    A["PDF path, optional --start / --end"] --> B{inspect_pdf}
-    B -->|missing / 0 pages / bad range| ERR[Report error and stop]
-    B -->|valid| LOOP["tqdm loop: for page start..end"]
-    LOOP --> T1["parse_page_docling (no OCR)"]
-    T1 --> J1{LLM judge}
-    J1 -->|acceptable| SAVE["Append page to output file"]
-    J1 -->|unacceptable| T2["parse_page_docling (OCR)"]
-    T2 --> J2{LLM judge}
-    J2 -->|acceptable| SAVE
-    J2 -->|unacceptable| T3[vlm_transcribe_page]
-    T3 --> SAVE
-    SAVE --> MORE{More pages?}
-    MORE -->|yes| LOOP
-    MORE -->|no| REP[Report path + method per page]
+    START --> INIT[init_queue: build file queue]
+    INIT -->|files found| LOAD[load_file: inspect_pdf + bounds]
+    INIT -->|error / empty| FIN[finalize: report]
+    LOAD -->|skip: warning| NEXTF[next_file]
+    LOAD -->|ok| PARSE["parse: docling, no OCR"]
+    PARSE --> JUDGE{judge: LLM verdict}
+    JUDGE -->|acceptable| SAVE["save: append page (idempotent) + CSV"]
+    JUDGE -->|reject| POCR["parse_ocr: docling + OCR"]
+    POCR --> JUDGE
+    JUDGE -->|reject again| VLM[vlm: VLM transcription]
+    VLM --> SAVE
+    SAVE -->|page <= last| PARSE
+    SAVE -->|range done| NEXTF
+    NEXTF -->|more files| LOAD
+    NEXTF -->|queue done| FIN
+    FIN --> END
 ```
 
 | Module | Responsibility |
 |---|---|
 | `aipdf2md.cli` | Thin click CLI; entry point only, no business logic. |
-| `aipdf2md.agent` | Orchestration: `run()` entry point, deterministic `convert_document` / `convert_page` pipeline, LLM quality judge, tqdm progress and status narration. |
+| `aipdf2md.agent` | LangGraph pipeline: `build_pipeline()` (compiled graph, embeddable as a subgraph), `run()` entry point, LLM quality judge, tqdm progress and status narration. |
 | `aipdf2md.tools` | LangChain `@tool` functions used by the pipeline; importable for multi-agent systems. |
 | `aipdf2md.prompts` | All LLM/VLM/judge prompts (English only). |
 | `aipdf2md.config` | `config.yaml` and `.env` loading (omegaconf + dotenv). |
-| `aipdf2md.log` | Logging setup: timestamped rotating log files under `logs/`. |
+| `aipdf2md.log` | Logging setup and CSV conversion statistics under `logs/`. |
+
+## Checkpoints & resume
+
+The pipeline state (file queue, current file/page, per-page methods) is
+checkpointed **between graph nodes** into the SQLite database configured
+by `checkpoint_path` in `config.yaml` (default
+`data/interim/checkpoints.sqlite`; package `langgraph-checkpoint-sqlite`).
+Every command line maps to a deterministic **thread id** — think of it as
+a save-slot name: repeating the same command targets the same slot.
+
+- A normal run always starts fresh (existing output is overwritten).
+- A crashed or interrupted run (Ctrl+C, `kill -9`, power loss) is resumed
+  by repeating **the same command with `--resume`**: the graph continues
+  from the last checkpoint instead of starting over. Already finished
+  pages are not re-converted (expensive VLM calls are not repeated), and
+  page writes are idempotent, so a crash mid-write never duplicates a
+  page.
+- `--resume` on a finished run prints "already finished" and changes
+  nothing.
+
+```sh
+uv run aipdf2md            # ... interrupted at file 3 of 19, page 7
+uv run aipdf2md --resume   # continues exactly from file 3, page 7
+```
+
+Inspecting stored threads (e.g. for debugging):
+
+```python
+from langgraph.checkpoint.sqlite import SqliteSaver
+
+with SqliteSaver.from_conn_string("data/interim/checkpoints.sqlite") as cp:
+    print({t.config["configurable"]["thread_id"] for t in cp.list(None)})
+```
+
+Note: the checkpoint DB is a single-writer sqlite file — run one
+`aipdf2md` process per `checkpoint_path` at a time. Old threads accumulate
+in the DB; deleting the file (or pointing `checkpoint_path` elsewhere)
+resets all runs.
+
+## Why LangGraph
+
+- **Crash resume for free** — super-step checkpoints + `--resume` (above).
+- **Free tracing** — set `LANGSMITH_TRACING=true` and `LANGSMITH_API_KEY`
+  and every node/LLM call is traced to
+  [LangSmith](https://docs.langchain.com/langsmith/home) (spans, prompts,
+  tokens, latency) with zero instrumentation. Off by default; note that
+  traces include page content.
+- **Time travel** — `graph.get_state_history(config)` lists every
+  checkpoint of a run; you can fork from any of them (e.g. re-run a page
+  with a different judge model).
+- **Live events** — `graph.stream()` yields an event per node: a ready
+  data source for external monitors/UIs.
+- **Composability** — `build_pipeline()` returns a standard LangChain
+  Runnable that embeds as a subgraph into a larger LangGraph multi-agent
+  system (inheriting the parent's checkpointer) or wraps into a tool for
+  another agent.
 
 ### Tools
 
@@ -130,6 +189,10 @@ judge:
 logging:
   level: INFO          # log level for the log file
   dir: logs            # directory for timestamped log files
+
+checkpoint_path: data/interim/checkpoints.sqlite
+                       # SQLite DB with LangGraph run checkpoints
+                       # (see "Checkpoints & resume")
 ```
 
 ### Logging
@@ -161,36 +224,26 @@ stratec-gesac-razvertki-2025.pdf,google/gemma-4-31b-it,google/gemma-4-31b-it,7,v
 
 ## Usage
 
-**Batch mode** — convert every PDF in `raw_data_dir` (results go to
-`processed_data_dir`; two progress bars: file queue + pages of the current
-file; files failing inspection are skipped with a warning):
+Every user scenario (all commands run from the project root):
 
-```sh
-uv run aipdf2md
-```
+| Scenario | Command |
+|---|---|
+| Batch: every PDF in `raw_data_dir` | `uv run aipdf2md` |
+| **Resume** batch after a crash | `uv run aipdf2md --resume` |
+| Single file (`-o` required with `-i`) | `uv run aipdf2md -i data/raw/catalog.pdf -o out/catalog.md` |
+| Single file, page range | `uv run aipdf2md -i data/raw/catalog.pdf -o out/pages.md -s 3 -e 5` |
+| Single page (range of one) | `uv run aipdf2md -i data/raw/catalog.pdf -o out/page5.md -s 5 -e 5` |
+| From page 10 to the end | `uv run aipdf2md -i data/raw/catalog.pdf -o out/tail.md -s 10` |
+| First 10 pages | `uv run aipdf2md -i data/raw/catalog.pdf -o out/head.md -e 10` |
+| Resume a single-file run | `uv run aipdf2md -i data/raw/catalog.pdf -o out/catalog.md --resume` |
+| Alternative config file | `uv run aipdf2md -c configs/experiment.yaml` |
+| LangSmith tracing | `LANGSMITH_TRACING=true LANGSMITH_API_KEY=... uv run aipdf2md` |
 
-**Single file** — `-o` is required together with `-i`:
-
-```sh
-uv run aipdf2md -i data/raw/stratec-gesac-razvertki-2025.pdf -o out/razvertki.md
-```
-
-With a page range (1-based, inclusive):
-
-```sh
-uv run aipdf2md -i data/raw/stratec-gesac-razvertki-2025.pdf -o out/pages.md -s 3 -e 5
-```
-
-`--start` and `--end` may be used independently: only `-s 10` converts from
-page 10 to the end, only `-e 10` converts pages 1-10. A single page is a
-range of one (`-s 5 -e 5`). Without `-i`, the `-o`, `-s` and `-e` options
+Batch mode details: results go to `processed_data_dir`; two progress bars
+(file queue + pages of the current file); files failing inspection are
+skipped with a warning. `--start`/`--end` are 1-based and inclusive; each
+may be used independently. Without `-i`, the `-o`, `-s` and `-e` options
 are ignored (a warning is printed).
-
-Use an alternative configuration file:
-
-```sh
-uv run aipdf2md -c configs/experiment.yaml
-```
 
 Default output naming in `processed_data_dir`:
 
@@ -211,7 +264,7 @@ AIpdf2md/
 ├── src/aipdf2md/       # the package: cli, agent, tools, prompts, config, log
 ├── data/
 │   ├── raw/            # source PDFs (gitignored)
-│   ├── interim/        # intermediate files (gitignored)
+│   ├── interim/        # intermediate files: checkpoints.sqlite (gitignored)
 │   └── processed/      # final Markdown output (gitignored)
 ├── notebooks/          # Jupyter experiments
 ├── logs/               # run logs (gitignored)

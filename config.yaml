@@ -23,3 +23,5 @@ judge:
 logging:
   level: INFO
   dir: logs
+
+checkpoint_path: data/interim/checkpoints.sqlite

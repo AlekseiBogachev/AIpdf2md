@@ -37,6 +37,18 @@ def _cfg() -> DictConfig:
     return _CONFIG
 
 
+def set_config(config: DictConfig) -> None:
+    """Inject the configuration for all tools in this module.
+
+    Parameters
+    ----------
+    config : DictConfig
+        The configuration to use instead of loading ``config.yaml``.
+    """
+    global _CONFIG
+    _CONFIG = config
+
+
 def _get_converter(use_ocr: bool):
     """Return a cached docling DocumentConverter for the given OCR mode.
 

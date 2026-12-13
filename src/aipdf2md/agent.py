@@ -1,17 +1,23 @@
-"""Deterministic conversion pipeline orchestration for AIpdf2md.
+"""Conversion pipeline orchestration for AIpdf2md, built on LangGraph.
 
-The page loop, quality triage chain (docling -> docling+OCR -> VLM),
-result assembly and saving all run in code. The LLM is used only as a
+The file queue, the page loop and the quality triage chain
+(docling -> docling+OCR -> VLM) are modeled as a ``StateGraph`` whose
+state is checkpointed between nodes with ``SqliteSaver``. A crashed run
+is resumed from the last checkpoint by re-invoking the graph with the
+same thread id (the ``--resume`` CLI flag). The LLM is used only as a
 quality judge (structured output) and as the VLM transcription fallback.
-Progress is shown with tqdm bars and expert status narration.
 """
 
+import hashlib
 import json
 import logging
 from enum import StrEnum
 from pathlib import Path
+from typing import TypedDict
 
 from langchain_openrouter import ChatOpenRouter
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import END, START, StateGraph
 from omegaconf import DictConfig
 from pydantic import BaseModel, Field
 from tqdm import tqdm
@@ -24,6 +30,7 @@ from aipdf2md.tools import (
     make_output_path,
     parse_page_docling,
     save_markdown,
+    set_config,
     vlm_transcribe_page,
 )
 
@@ -34,7 +41,7 @@ class Method(StrEnum):
     """Canonical page recognition methods used across the pipeline.
 
     Members are plain strings (``StrEnum``), so they serialize directly
-    into CSV rows, f-strings and log messages.
+    into checkpoints, CSV rows, f-strings and log messages.
     """
 
     PARSING = "parsing"  # docling, embedded text layer
@@ -51,6 +58,68 @@ _METHOD_DISPLAY: dict[Method, str] = {
 }
 
 
+class PipelineState(TypedDict):
+    """Serializable state of the conversion pipeline.
+
+    Attributes
+    ----------
+    files : list[str]
+        Queue of PDF paths to convert.
+    file_idx : int
+        Index of the file currently being processed.
+    page_count, first, last : int
+        Page count of the current file and the converted page range.
+    out_path : str
+        Output Markdown path of the current file.
+    page : int
+        Current 1-based page number.
+    text : str
+        Latest candidate Markdown of the current page.
+    method : str
+        Canonical ``Method`` value of the current triage stage.
+    verdict : bool
+        Last judge verdict for the current page.
+    methods : dict[int, str]
+        Accumulated page -> method mapping for the report.
+    outcomes : list[str]
+        Per-file summary lines (batch mode).
+    input_file, output_file : str | None
+        Single-file mode parameters; ``input_file=None`` selects batch.
+    start, end : int | None
+        Requested page range (None = document bounds).
+    skip : bool
+        Whether the current file is being skipped.
+    fresh : bool
+        Whether the current output file may be overwritten (reset per
+        file; survives checkpoints so resumed runs never wipe progress).
+    error : str
+        Fatal error message, if any.
+    report : str
+        Final report assembled by the ``finalize`` node.
+    """
+
+    files: list[str]
+    file_idx: int
+    page_count: int
+    first: int
+    last: int
+    out_path: str
+    page: int
+    text: str
+    method: str
+    verdict: bool
+    methods: dict[int, str]
+    outcomes: list[str]
+    input_file: str | None
+    output_file: str | None
+    start: int | None
+    end: int | None
+    skip: bool
+    fresh: bool
+    error: str
+    report: str
+
+
 class QualityAssessment(BaseModel):
     """Quality assessment of a single-page conversion result."""
 
@@ -58,6 +127,38 @@ class QualityAssessment(BaseModel):
         description="Whether the conversion result is acceptable."
     )
     reason: str = Field(description="Brief justification of the verdict.")
+
+
+_CFG: DictConfig | None = None
+_QUEUE_BAR: tqdm | None = None
+_PAGE_BAR: tqdm | None = None
+
+
+def _cfg() -> DictConfig:
+    """Return the cached agent configuration, loading it on first call.
+
+    Returns
+    -------
+    DictConfig
+        The agent configuration.
+    """
+    global _CFG
+    if _CFG is None:
+        _CFG = load_config()
+    return _CFG
+
+
+def _set_cfg(cfg: DictConfig) -> None:
+    """Inject the configuration for the pipeline and the tools module.
+
+    Parameters
+    ----------
+    cfg : DictConfig
+        The configuration to share with all nodes and tools.
+    """
+    global _CFG
+    _CFG = cfg
+    set_config(cfg)
 
 
 def _narrate(message: str) -> None:
@@ -84,6 +185,49 @@ def _warn(message: str) -> None:
     logger.warning(message)
 
 
+def _sync_bars(state: PipelineState) -> None:
+    """Create or update the tqdm bars from the pipeline state.
+
+    Bars are transient display objects: they are not part of the
+    checkpointed state and are simply rebuilt from it, so a resumed run
+    shows the correct position again.
+
+    Parameters
+    ----------
+    state : PipelineState
+        The current pipeline state.
+    """
+    global _QUEUE_BAR, _PAGE_BAR
+    total_files = len(state["files"])
+    if total_files > 1:
+        if _QUEUE_BAR is None or _QUEUE_BAR.total != total_files:
+            _QUEUE_BAR = tqdm(
+                total=total_files, desc="Converting files", unit="file"
+            )
+        _QUEUE_BAR.n = state["file_idx"]
+        _QUEUE_BAR.refresh()
+    total_pages = state["last"] - state["first"] + 1
+    if state["out_path"] and total_pages > 0:
+        desc = f"Pages of {Path(state['files'][state['file_idx']]).name}"
+        if _PAGE_BAR is None or _PAGE_BAR.total != total_pages:
+            if _PAGE_BAR is not None:
+                _PAGE_BAR.close()
+            _PAGE_BAR = tqdm(
+                total=total_pages, desc=desc, unit="page", leave=False
+            )
+        _PAGE_BAR.n = state["page"] - state["first"]
+        _PAGE_BAR.refresh()
+
+
+def _close_bars() -> None:
+    """Close any open tqdm bars."""
+    global _QUEUE_BAR, _PAGE_BAR
+    for bar in (_PAGE_BAR, _QUEUE_BAR):
+        if bar is not None:
+            bar.close()
+    _QUEUE_BAR = _PAGE_BAR = None
+
+
 def judge_quality(
     text: str,
     page: int,
@@ -103,15 +247,15 @@ def judge_quality(
     page : int
         1-based page number the text belongs to.
     config : DictConfig | None, optional
-        Agent configuration. When omitted, it is loaded from
-        ``config.yaml``.
+        Agent configuration. When omitted, the cached/injected one is
+        used, falling back to ``config.yaml``.
 
     Returns
     -------
     QualityAssessment
         The verdict with a brief justification.
     """
-    cfg = config if config is not None else load_config()
+    cfg = config if config is not None else _cfg()
     max_chars = int(cfg.judge.max_chars)
     excerpt = text
     if 0 < max_chars < len(excerpt):
@@ -140,248 +284,476 @@ def judge_quality(
     return verdict
 
 
-def convert_page(
-    pdf_path: str | Path,
-    page: int,
-    position: int,
-    total: int,
-    config: DictConfig | None = None,
-) -> tuple[str, Method]:
-    """Convert one PDF page to Markdown via the deterministic triage chain.
+# --------------------------------------------------------------------------
+# Graph nodes
+# --------------------------------------------------------------------------
 
-    Tries docling, then docling with OCR, then the VLM, keeping the first
-    result the LLM judge accepts. Every step is narrated to the user.
-    A page no method recognized is returned with ``Method.FAILED``.
+
+def _node_init_queue(state: PipelineState) -> dict:
+    """Build the file queue from the mode parameters.
 
     Parameters
     ----------
-    pdf_path : str | Path
-        Path to the PDF file.
-    page : int
-        1-based page number in the document.
-    position : int
-        1-based position of the page within the converted range.
-    total : int
-        Number of pages in the converted range (for progress narration).
-    config : DictConfig | None, optional
-        Agent configuration. When omitted, it is loaded from
-        ``config.yaml``.
+    state : PipelineState
+        The initial state.
 
     Returns
     -------
-    tuple[str, Method]
-        The Markdown text (or an ``ERROR:`` placeholder) and the canonical
-        recognition method.
+    dict
+        Updated ``files``, ``file_idx`` and possibly ``error``.
     """
-    cfg = config if config is not None else load_config()
-    path = str(pdf_path)
+    cfg = _cfg()
+    if state["input_file"] is not None:
+        files = [state["input_file"]]
+    else:
+        raw_dir = Path(str(cfg.raw_data_dir))
+        if not raw_dir.is_dir():
+            return {
+                "files": [],
+                "error": f"raw data directory not found: {raw_dir}",
+            }
+        files = sorted(str(p) for p in raw_dir.glob("*.pdf"))
+        if not files:
+            return {
+                "files": [],
+                "error": f"No PDF files found in {raw_dir}.",
+            }
+    logger.info("queue initialized with %d file(s)", len(files))
+    return {"files": files, "file_idx": 0}
 
+
+def _node_load_file(state: PipelineState) -> dict:
+    """Inspect the current file and prepare its conversion fields.
+
+    Parameters
+    ----------
+    state : PipelineState
+        The current pipeline state.
+
+    Returns
+    -------
+    dict
+        Updated document fields, or ``skip``/``outcomes`` on failure.
+    """
+    pdf = state["files"][state["file_idx"]]
+    name = Path(pdf).name
+    _narrate(f"Processing {name}...")
+    info = json.loads(inspect_pdf.invoke({"pdf_path": pdf}))
+    reason = None
+    if not info["exists"]:
+        reason = "file not found"
+    elif info.get("error"):
+        reason = str(info["error"])
+    elif info["page_count"] == 0:
+        reason = "the PDF file contains 0 pages"
+
+    first = state["start"] if state["start"] is not None else 1
+    last = state["end"] if state["end"] is not None else info["page_count"]
+    if reason is None and not (1 <= first <= last <= info["page_count"]):
+        reason = (
+            f"invalid page range {first}-{last} for a "
+            f"{info['page_count']}-page document"
+        )
+    if reason is not None:
+        _warn(f"skipping {name}: {reason}")
+        return {
+            "skip": True,
+            "outcomes": [
+                *state["outcomes"],
+                f"- `{name}` — skipped ({reason})",
+            ],
+            "error": reason if state["input_file"] is not None else "",
+        }
+
+    whole = first == 1 and last == info["page_count"]
+    if state["output_file"] is not None:
+        out_path = str(state["output_file"])
+    else:
+        out_path = make_output_path.invoke(
+            {
+                "pdf_path": pdf,
+                "start": None if whole else first,
+                "end": None if whole else last,
+            }
+        )
+    if state["fresh"] and Path(out_path).exists():
+        logger.info("fresh run: removing existing output %s", out_path)
+        Path(out_path).unlink()
+    logger.info("converting %s pages %d-%d -> %s", pdf, first, last, out_path)
+    return {
+        "skip": False,
+        "fresh": False,
+        "page_count": info["page_count"],
+        "first": first,
+        "last": last,
+        "out_path": out_path,
+        "page": first,
+        "methods": {},
+        "error": "",
+    }
+
+
+def _node_parse(state: PipelineState) -> dict:
+    """Parse the current page with docling (no OCR).
+
+    Parameters
+    ----------
+    state : PipelineState
+        The current pipeline state.
+
+    Returns
+    -------
+    dict
+        The page text and ``Method.PARSING``.
+    """
+    pdf = state["files"][state["file_idx"]]
+    page = state["page"]
+    position = page - state["first"] + 1
+    total = state["last"] - state["first"] + 1
     _narrate(
         f"Page {page} ({position} of {total}) — extracting the embedded "
         "text layer with docling..."
     )
     text = parse_page_docling.invoke(
-        {"pdf_path": path, "page": page, "use_ocr": False}
+        {"pdf_path": pdf, "page": page, "use_ocr": False}
     )
-    verdict = judge_quality(text, page, cfg)
-    if verdict.acceptable:
-        _narrate(
-            f"Page {page} — docling output accepted ({len(text):,} characters)"
-        )
-        return text, Method.PARSING
-    _narrate(
-        f"Page {page} — text layer rejected ({verdict.reason}); "
-        f"escalating to OCR at {cfg.ocr.dpi} DPI"
-    )
+    return {"text": text, "method": Method.PARSING.value}
 
+
+def _node_parse_ocr(state: PipelineState) -> dict:
+    """Parse the current page with docling and OCR.
+
+    Parameters
+    ----------
+    state : PipelineState
+        The current pipeline state.
+
+    Returns
+    -------
+    dict
+        The page text and ``Method.OCR``.
+    """
+    cfg = _cfg()
+    pdf = state["files"][state["file_idx"]]
+    page = state["page"]
+    _narrate(f"Page {page} — re-parsing with OCR at {cfg.ocr.dpi} DPI...")
     text = parse_page_docling.invoke(
-        {"pdf_path": path, "page": page, "use_ocr": True}
+        {"pdf_path": pdf, "page": page, "use_ocr": True}
     )
-    verdict = judge_quality(text, page, cfg)
-    if verdict.acceptable:
-        _narrate(
-            f"Page {page} — OCR output accepted ({len(text):,} characters)"
-        )
-        return text, Method.OCR
-    _narrate(
-        f"Page {page} — OCR output failed the quality check "
-        f"({verdict.reason}); falling back to VLM transcription"
-    )
+    return {"text": text, "method": Method.OCR.value}
 
-    text = vlm_transcribe_page.invoke({"pdf_path": path, "page": page})
+
+def _node_judge(state: PipelineState) -> dict:
+    """Judge the current candidate text and narrate the verdict.
+
+    Parameters
+    ----------
+    state : PipelineState
+        The current pipeline state.
+
+    Returns
+    -------
+    dict
+        The boolean ``verdict``.
+    """
+    cfg = _cfg()
+    page = state["page"]
+    method = Method(state["method"])
+    verdict = judge_quality(state["text"], page, cfg)
+    if verdict.acceptable:
+        label = "docling" if method is Method.PARSING else "OCR"
+        _narrate(
+            f"Page {page} — {label} output accepted "
+            f"({len(state['text']):,} characters)"
+        )
+    elif method is Method.PARSING:
+        _narrate(
+            f"Page {page} — text layer rejected ({verdict.reason}); "
+            f"escalating to OCR at {cfg.ocr.dpi} DPI"
+        )
+    else:
+        _narrate(
+            f"Page {page} — OCR output failed the quality check "
+            f"({verdict.reason}); falling back to VLM transcription"
+        )
+    return {"verdict": verdict.acceptable}
+
+
+def _node_vlm(state: PipelineState) -> dict:
+    """Transcribe the current page with the VLM.
+
+    Parameters
+    ----------
+    state : PipelineState
+        The current pipeline state.
+
+    Returns
+    -------
+    dict
+        The page text and ``Method.VLM`` or ``Method.FAILED``.
+    """
+    pdf = state["files"][state["file_idx"]]
+    page = state["page"]
+    text = vlm_transcribe_page.invoke({"pdf_path": pdf, "page": page})
     if text.startswith("ERROR:"):
         _narrate(f"Page {page} — VLM transcription failed: {text}")
-        return text, Method.FAILED
+        return {"text": text, "method": Method.FAILED.value}
     _narrate(
         f"Page {page} — VLM transcription completed ({len(text):,} characters)"
     )
-    return text, Method.VLM
+    return {"text": text, "method": Method.VLM.value}
 
 
-def convert_document(
-    pdf_path: str | Path,
-    start: int | None = None,
-    end: int | None = None,
-    output_path: str | Path | None = None,
-    config: DictConfig | None = None,
-) -> str:
-    """Convert a PDF document (or a page range of it) to Markdown.
+def _node_save(state: PipelineState) -> dict:
+    """Save the current page and record statistics.
 
-    Pages are processed one by one; each page is appended to the output
-    file immediately, so an unexpected shutdown never loses finished work.
+    The write is idempotent: if the page heading already exists in the
+    output file (a node re-execution after a crash mid-save), the write
+    is skipped so resumed runs never duplicate pages.
 
     Parameters
     ----------
-    pdf_path : str | Path
-        Path to the PDF file.
-    start : int | None, optional
-        1-based first page to convert. Defaults to the first page.
-    end : int | None, optional
-        1-based last page to convert. Defaults to the last page.
-    output_path : str | Path | None, optional
-        Explicit output file path. When omitted, the path is derived from
-        ``processed_data_dir`` via ``make_output_path``.
-    config : DictConfig | None, optional
-        Agent configuration. When omitted, it is loaded from
-        ``config.yaml``.
+    state : PipelineState
+        The current pipeline state.
 
     Returns
     -------
-    str
-        A report with the output path and the method used per page.
+    dict
+        Updated ``methods`` and the advanced ``page`` pointer.
     """
-    cfg = config if config is not None else load_config()
-    info = json.loads(inspect_pdf.invoke({"pdf_path": str(pdf_path)}))
-    if not info["exists"]:
-        return f"Error: file not found: {pdf_path}"
-    if info.get("error"):
-        return f"Error: cannot read {pdf_path}: {info['error']}"
-    page_count = info["page_count"]
-    if page_count == 0:
-        return f"Error: the PDF file contains 0 pages: {pdf_path}"
+    cfg = _cfg()
+    pdf = state["files"][state["file_idx"]]
+    page = state["page"]
+    method = Method(state["method"])
+    out_path = Path(state["out_path"])
 
-    first = start if start is not None else 1
-    last = end if end is not None else page_count
-    if not (1 <= first <= last <= page_count):
-        return (
-            f"Error: invalid page range {first}-{last} for a "
-            f"{page_count}-page document: {pdf_path}"
-        )
-    whole = first == 1 and last == page_count
-    if output_path is not None:
-        out_path = str(output_path)
+    heading = f"## Page {page}\n"
+    if out_path.exists() and heading in out_path.read_text(encoding="utf-8"):
+        _narrate(f"Page {page} — already saved, skipping write")
     else:
-        out_path = make_output_path.invoke(
-            {
-                "pdf_path": str(pdf_path),
-                "start": None if whole else first,
-                "end": None if whole else last,
-            }
+        body = (
+            f"*{state['text']}*" if method is Method.FAILED else state["text"]
         )
-    logger.info(
-        "converting %s pages %d-%d -> %s", pdf_path, first, last, out_path
-    )
-
-    methods: dict[int, Method] = {}
-    pages = tqdm(
-        range(first, last + 1),
-        desc=f"Pages of {Path(pdf_path).name}",
-        unit="page",
-        leave=False,
-    )
-    for page in pages:
-        text, method = convert_page(
-            pdf_path,
-            page,
-            page - first + 1,
-            last - first + 1,
-            cfg,
-        )
-        log_page_stat(
-            cfg.logging.dir,
-            Path(pdf_path).name,
-            cfg.agent.model,
-            cfg.vlm.model,
-            page,
-            method,
-        )
-        if method is Method.FAILED:
-            text = f"*{text}*"
-        methods[page] = method
         save_markdown.invoke(
             {
-                "text": f"## Page {page}\n\n{text}",
-                "output_path": out_path,
-                "append": page != first,
+                "text": f"{heading}\n{body}",
+                "output_path": str(out_path),
+                "append": True,
             }
         )
-
-    lines = [
-        f"The PDF file `{pdf_path}` (pages {first}-{last} of "
-        f"{page_count}) has been converted to Markdown.",
-        "",
-        f"**Output path:** `{out_path}`",
-        "",
-        "**Conversion method per page:**",
-    ]
-    lines += [
-        f"- Page {page}: {_METHOD_DISPLAY[method]}"
-        for page, method in methods.items()
-    ]
-    failed = [p for p, m in methods.items() if m is Method.FAILED]
-    if failed:
-        failed_pages = ", ".join(str(p) for p in failed)
-        lines += ["", f"**Failed pages:** {failed_pages}"]
-    report = "\n".join(lines)
-    logger.info("conversion finished:\n%s", report)
-    return report
+    # A re-executed save node may log the same page twice; that is rare
+    # (crash between the write and the checkpoint) and only affects stats.
+    log_page_stat(
+        cfg.logging.dir,
+        Path(pdf).name,
+        cfg.agent.model,
+        cfg.vlm.model,
+        page,
+        method,
+    )
+    return {
+        "methods": {**state["methods"], page: method.value},
+        "page": page + 1,
+    }
 
 
-def convert_queue(config: DictConfig | None = None) -> str:
-    """Convert all PDF files from the configured raw data directory.
-
-    Files are filtered by the ``.pdf`` extension; a file that fails
-    inspection produces a warning and is skipped. An outer tqdm bar shows
-    queue progress while each file displays its own pages bar.
+def _node_next_file(state: PipelineState) -> dict:
+    """Finalize the current file and advance the queue pointer.
 
     Parameters
     ----------
-    config : DictConfig | None, optional
-        Agent configuration. When omitted, it is loaded from
-        ``config.yaml``.
+    state : PipelineState
+        The current pipeline state.
+
+    Returns
+    -------
+    dict
+        Updated ``outcomes``, ``file_idx`` and the per-file ``fresh`` flag.
+    """
+    outcomes = state["outcomes"]
+    if not state["skip"]:
+        name = Path(state["files"][state["file_idx"]]).name
+        outcomes = [*outcomes, f"- `{name}` — converted"]
+    return {
+        "outcomes": outcomes,
+        "file_idx": state["file_idx"] + 1,
+        "methods": {},
+        "skip": False,
+        "fresh": True,
+    }
+
+
+def _node_finalize(state: PipelineState) -> dict:
+    """Assemble the final report.
+
+    Parameters
+    ----------
+    state : PipelineState
+        The final pipeline state.
+
+    Returns
+    -------
+    dict
+        The ``report`` string.
+    """
+    _close_bars()
+    if state["error"]:
+        report = f"Error: {state['error']}"
+    elif state["input_file"] is not None:
+        lines = [
+            f"The PDF file `{state['input_file']}` (pages "
+            f"{state['first']}-{state['last']} of {state['page_count']}) "
+            "has been converted to Markdown.",
+            "",
+            f"**Output path:** `{state['out_path']}`",
+            "",
+            "**Conversion method per page:**",
+        ]
+        lines += [
+            f"- Page {page}: {_METHOD_DISPLAY[Method(method)]}"
+            for page, method in sorted(state["methods"].items())
+        ]
+        failed = [
+            p for p, m in state["methods"].items() if Method(m) is Method.FAILED
+        ]
+        if failed:
+            failed_pages = ", ".join(str(p) for p in sorted(failed))
+            lines += ["", f"**Failed pages:** {failed_pages}"]
+        report = "\n".join(lines)
+    else:
+        report = "\n".join(["Batch conversion finished:", *state["outcomes"]])
+    logger.info("run finished:\n%s", report)
+    return {"report": report}
+
+
+# --------------------------------------------------------------------------
+# Routers
+# --------------------------------------------------------------------------
+
+
+def _route_after_init(state: PipelineState) -> str:
+    """Route from ``init_queue``: stop on error, otherwise load files."""
+    return "finalize" if state["error"] or not state["files"] else "load_file"
+
+
+def _route_after_load(state: PipelineState) -> str:
+    """Route from ``load_file``: skip failed files, otherwise parse."""
+    return "next_file" if state["skip"] else "parse"
+
+
+def _route_after_judge(state: PipelineState) -> str:
+    """Route from ``judge`` along the triage chain."""
+    if state["verdict"]:
+        return "save"
+    return "parse_ocr" if Method(state["method"]) is Method.PARSING else "vlm"
+
+
+def _route_after_save(state: PipelineState) -> str:
+    """Route from ``save``: more pages, or the next file."""
+    return "parse" if state["page"] <= state["last"] else "next_file"
+
+
+def _route_after_next_file(state: PipelineState) -> str:
+    """Route from ``next_file``: more files, or finalize."""
+    return (
+        "load_file" if state["file_idx"] < len(state["files"]) else "finalize"
+    )
+
+
+# --------------------------------------------------------------------------
+# Graph assembly and public API
+# --------------------------------------------------------------------------
+
+
+def build_pipeline(checkpointer=None):
+    """Build and compile the conversion pipeline graph.
+
+    The compiled graph is a standard LangChain Runnable and may be
+    embedded as a subgraph node into a larger LangGraph system (it then
+    inherits the parent's checkpointer).
+
+    Parameters
+    ----------
+    checkpointer : langgraph.checkpoint.base.BaseCheckpointSaver | None
+        Checkpoint saver. When None, the graph is compiled without
+        persistence (e.g. for embedding as a subgraph).
+
+    Returns
+    -------
+    langgraph.graph.state.CompiledStateGraph
+        The compiled pipeline graph.
+    """
+    builder = StateGraph(PipelineState)
+    builder.add_node("init_queue", _node_init_queue)
+    builder.add_node("load_file", _node_load_file)
+    builder.add_node("parse", _node_parse)
+    builder.add_node("parse_ocr", _node_parse_ocr)
+    builder.add_node("judge", _node_judge)
+    builder.add_node("vlm", _node_vlm)
+    builder.add_node("save", _node_save)
+    builder.add_node("next_file", _node_next_file)
+    builder.add_node("finalize", _node_finalize)
+
+    builder.add_edge(START, "init_queue")
+    builder.add_conditional_edges(
+        "init_queue",
+        _route_after_init,
+        {"load_file": "load_file", "finalize": "finalize"},
+    )
+    builder.add_conditional_edges(
+        "load_file",
+        _route_after_load,
+        {"parse": "parse", "next_file": "next_file"},
+    )
+    builder.add_edge("parse", "judge")
+    builder.add_edge("parse_ocr", "judge")
+    builder.add_conditional_edges(
+        "judge",
+        _route_after_judge,
+        {"save": "save", "parse_ocr": "parse_ocr", "vlm": "vlm"},
+    )
+    builder.add_edge("vlm", "save")
+    builder.add_conditional_edges(
+        "save",
+        _route_after_save,
+        {"parse": "parse", "next_file": "next_file"},
+    )
+    builder.add_conditional_edges(
+        "next_file",
+        _route_after_next_file,
+        {"load_file": "load_file", "finalize": "finalize"},
+    )
+    builder.add_edge("finalize", END)
+    return builder.compile(checkpointer=checkpointer)
+
+
+def _thread_id(
+    input_file: str | Path | None,
+    output_file: str | Path | None,
+    start: int | None,
+    end: int | None,
+) -> str:
+    """Derive a deterministic checkpoint thread id from the invocation.
+
+    Parameters
+    ----------
+    input_file : str | Path | None
+        Single input PDF, or None for batch mode.
+    output_file : str | Path | None
+        Output path of single-file mode.
+    start : int | None
+        First page of the range.
+    end : int | None
+        Last page of the range.
 
     Returns
     -------
     str
-        A summary with the outcome for every queued file.
+        A stable thread id for ``--resume``.
     """
-    cfg = config if config is not None else load_config()
-    raw_dir = Path(str(cfg.raw_data_dir))
-    if not raw_dir.is_dir():
-        return f"Error: raw data directory not found: {raw_dir}"
-    pdfs = sorted(raw_dir.glob("*.pdf"))
-    if not pdfs:
-        return f"No PDF files found in {raw_dir}."
-
-    outcomes: list[str] = []
-    for pdf in tqdm(pdfs, desc="Converting files", unit="file"):
-        _narrate(f"Processing {pdf.name}...")
-        info = json.loads(inspect_pdf.invoke({"pdf_path": str(pdf)}))
-        reason = (
-            None
-            if info["exists"] and info["page_count"] > 0
-            else info.get("error") or "file missing or 0 pages"
-        )
-        if reason is not None:
-            _warn(f"skipping {pdf.name}: {reason}")
-            outcomes.append(f"- `{pdf.name}` — skipped ({reason})")
-            continue
-        convert_document(pdf, config=cfg)
-        outcomes.append(f"- `{pdf.name}` — converted")
-
-    summary = "\n".join(["Batch conversion finished:", *outcomes])
-    logger.info("batch finished:\n%s", summary)
-    return summary
+    key = "|".join(str(part) for part in (input_file, output_file, start, end))
+    digest = hashlib.sha1(key.encode()).hexdigest()[:16]
+    return f"aipdf2md-{digest}"
 
 
 def run(
@@ -390,13 +762,16 @@ def run(
     start: int | None = None,
     end: int | None = None,
     config_path: str | Path | None = None,
+    resume: bool = False,
 ) -> str:
     """Convert PDF file(s) into Markdown.
 
     Loads environment variables from ``.env`` (overriding existing ones),
-    loads the configuration and sets up logging. Without ``input_file``
-    the whole raw data directory is converted in batch mode; with
-    ``input_file`` only that file is converted.
+    loads the configuration, sets up logging, then runs the LangGraph
+    pipeline. Without ``input_file`` the whole raw data directory is
+    converted in batch mode. With ``resume=True`` the run continues from
+    the last checkpoint of the deterministic thread id derived from the
+    invocation.
 
     Parameters
     ----------
@@ -411,6 +786,12 @@ def run(
         1-based last page (single-file mode). Defaults to the last page.
     config_path : str | Path | None, optional
         Explicit path to ``config.yaml``.
+    resume : bool, optional
+        Continue from the last checkpoint of this invocation's thread.
+        Every invocation has a deterministic thread id derived from its
+        parameters, so a crashed run is resumed by repeating the same
+        command with ``--resume``. Without ``--resume`` the run always
+        starts fresh (existing output is overwritten).
 
     Returns
     -------
@@ -419,7 +800,46 @@ def run(
     """
     load_env()
     cfg = load_config(config_path)
+    _set_cfg(cfg)
     setup_logging(cfg.logging.level, cfg.logging.dir)
-    if input_file is None:
-        return convert_queue(cfg)
-    return convert_document(input_file, start, end, output_file, cfg)
+    checkpoint_path = Path(str(cfg.checkpoint_path))
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+
+    thread_id = _thread_id(input_file, output_file, start, end)
+    config = {"configurable": {"thread_id": thread_id}}
+    initial: PipelineState = {
+        "files": [],
+        "file_idx": 0,
+        "page_count": 0,
+        "first": 1,
+        "last": 0,
+        "out_path": "",
+        "page": 0,
+        "text": "",
+        "method": "",
+        "verdict": False,
+        "methods": {},
+        "outcomes": [],
+        "input_file": str(input_file) if input_file is not None else None,
+        "output_file": str(output_file) if output_file is not None else None,
+        "start": start,
+        "end": end,
+        "skip": False,
+        "fresh": True,
+        "error": "",
+        "report": "",
+    }
+    logger.info("starting run with thread_id=%s (resume=%s)", thread_id, resume)
+    with SqliteSaver.from_conn_string(str(checkpoint_path)) as checkpointer:
+        graph = build_pipeline(checkpointer)
+        if resume:
+            snapshot = graph.get_state(config)
+            if snapshot.values and not snapshot.next:
+                return (
+                    "This run is already finished; nothing to resume. "
+                    "Start without --resume for a fresh run."
+                )
+            result = graph.invoke(None, config)
+        else:
+            result = graph.invoke(initial, config)
+    return str(result["report"])

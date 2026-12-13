@@ -46,12 +46,19 @@ import click
     default=None,
     help="Path to config.yaml. Defaults to ./config.yaml.",
 )
+@click.option(
+    "--resume",
+    is_flag=True,
+    default=False,
+    help="Resume the run from its last checkpoint (same command line).",
+)
 def cli(
     input_file: Path | None,
     output_file: Path | None,
     start: int | None,
     end: int | None,
     config_path: Path | None,
+    resume: bool,
 ) -> None:
     """Convert PDF documents into Markdown files."""
     from aipdf2md.agent import run
@@ -77,6 +84,7 @@ def cli(
             start=start if input_file is not None else None,
             end=end if input_file is not None else None,
             config_path=config_path,
+            resume=resume,
         )
     except FileNotFoundError as exc:
         raise click.ClickException(str(exc)) from exc
