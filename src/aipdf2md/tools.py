@@ -37,6 +37,18 @@ def _cfg() -> DictConfig:
     return _CONFIG
 
 
+def set_config(config: DictConfig) -> None:
+    """Inject the configuration for all tools in this module.
+
+    Parameters
+    ----------
+    config : DictConfig
+        The configuration to use instead of loading ``config.yaml``.
+    """
+    global _CONFIG
+    _CONFIG = config
+
+
 def _get_converter(use_ocr: bool):
     """Return a cached docling DocumentConverter for the given OCR mode.
 
@@ -238,7 +250,7 @@ def make_output_path(
     Returns
     -------
     str
-        Path under ``data/processed/`` relative to the project root:
+        Path under the configured ``processed_data_dir``:
         ``<stem>.md`` for a whole document, ``<stem>_page_<N>.md`` for a
         single page and ``<stem>_pages_<S>-<E>.md`` for a page range.
     """
@@ -249,7 +261,7 @@ def make_output_path(
         name = f"{stem}_page_{start}.md"
     else:
         name = f"{stem}_pages_{start}-{end}.md"
-    output = Path("data") / "processed" / name
+    output = Path(str(_cfg().processed_data_dir)) / name
     logger.info("make_output_path: %s -> %s", pdf_path, output)
     return str(output)
 

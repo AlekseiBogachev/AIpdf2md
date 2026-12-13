@@ -10,27 +10,82 @@ import click
 
 
 @click.command(context_settings={"help_option_names": ["-h", "--help"]})
-@click.argument(
-    "pdf_path",
+@click.option(
+    "--input-file",
+    "-i",
     type=click.Path(exists=False, path_type=Path),
+    default=None,
+    help="Single PDF file to convert. Omit to batch-convert every PDF in "
+    "the configured raw_data_dir.",
+)
+@click.option(
+    "--output-file",
+    "-o",
+    type=click.Path(exists=False, path_type=Path),
+    default=None,
+    help="Output Markdown path. Required when --input-file is given.",
 )
 @click.option(
     "--start",
     "-s",
     type=click.IntRange(min=1),
     default=None,
-    help="1-based first page to convert. Defaults to the first page.",
+    help="1-based first page to convert (only with --input-file).",
 )
 @click.option(
     "--end",
     "-e",
     type=click.IntRange(min=1),
     default=None,
-    help="1-based last page to convert. Defaults to the last page.",
+    help="1-based last page to convert (only with --input-file).",
 )
-def cli(pdf_path: Path, start: int | None, end: int | None) -> None:
-    """Convert PDF_PATH (or a page range of it) into Markdown."""
+@click.option(
+    "--config-path",
+    "-c",
+    type=click.Path(exists=False, path_type=Path),
+    default=None,
+    help="Path to config.yaml. Defaults to ./config.yaml.",
+)
+@click.option(
+    "--resume",
+    is_flag=True,
+    default=False,
+    help="Resume the run from its last checkpoint (same command line).",
+)
+def cli(
+    input_file: Path | None,
+    output_file: Path | None,
+    start: int | None,
+    end: int | None,
+    config_path: Path | None,
+    resume: bool,
+) -> None:
+    """Convert PDF documents into Markdown files."""
     from aipdf2md.agent import run
 
-    report = run(pdf_path, start, end)
+    if input_file is None:
+        ignored = [
+            name
+            for name, value in (("-o", output_file), ("-s", start), ("-e", end))
+            if value is not None
+        ]
+        if ignored:
+            click.echo(
+                "Warning: without --input-file these options are ignored: "
+                + ", ".join(ignored)
+            )
+    elif output_file is None:
+        raise click.UsageError("--output-file is required with --input-file.")
+
+    try:
+        report = run(
+            input_file=input_file,
+            output_file=output_file if input_file is not None else None,
+            start=start if input_file is not None else None,
+            end=end if input_file is not None else None,
+            config_path=config_path,
+            resume=resume,
+        )
+    except FileNotFoundError as exc:
+        raise click.ClickException(str(exc)) from exc
     click.echo(report)

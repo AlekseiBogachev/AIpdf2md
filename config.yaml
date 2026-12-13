@@ -1,12 +1,15 @@
 provider_name: openrouter
 base_url: https://openrouter.ai/api/v1
 
+raw_data_dir: ./data/raw
+processed_data_dir: ./data/processed
+
 agent:
   model: google/gemma-4-31b-it
   temperature: 0.0
 
 vlm:
-  model: google/gemma-4-31b-it
+  model: google/gemini-4-hydrogen
   temperature: 0.0
   max_tokens: 4096
   dpi: 200
@@ -20,3 +23,5 @@ judge:
 logging:
   level: INFO
   dir: logs
+
+checkpoint_path: data/interim/checkpoints.sqlite
