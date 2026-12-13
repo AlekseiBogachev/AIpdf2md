@@ -238,7 +238,7 @@ def make_output_path(
     Returns
     -------
     str
-        Path under ``data/processed/`` relative to the project root:
+        Path under the configured ``processed_data_dir``:
         ``<stem>.md`` for a whole document, ``<stem>_page_<N>.md`` for a
         single page and ``<stem>_pages_<S>-<E>.md`` for a page range.
     """
@@ -249,7 +249,7 @@ def make_output_path(
         name = f"{stem}_page_{start}.md"
     else:
         name = f"{stem}_pages_{start}-{end}.md"
-    output = Path("data") / "processed" / name
+    output = Path(str(_cfg().processed_data_dir)) / name
     logger.info("make_output_path: %s -> %s", pdf_path, output)
     return str(output)
 

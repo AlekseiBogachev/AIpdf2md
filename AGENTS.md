@@ -23,6 +23,9 @@ AI agent that parses PDF documents into Markdown text files, later used to build
 - The user may write in any language, but agents must ALWAYS think/reason in English.
 - Docstrings use NumPy style (also enforced by ruff `D` rules).
 - Docstrings and all Markdown documentation are always written in English.
+- This is a standalone project. Documentation, docstrings and comments must
+  NOT reference other projects. Allowed references: libraries and their
+  documentation, and publications (web, arXiv).
 
 ## Toolchain
 

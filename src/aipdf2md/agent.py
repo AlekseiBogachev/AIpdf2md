@@ -3,11 +3,12 @@
 The page loop, quality triage chain (docling -> docling+OCR -> VLM),
 result assembly and saving all run in code. The LLM is used only as a
 quality judge (structured output) and as the VLM transcription fallback.
-Progress is shown with a tqdm bar and expert status narration.
+Progress is shown with tqdm bars and expert status narration.
 """
 
 import json
 import logging
+from enum import StrEnum
 from pathlib import Path
 
 from langchain_openrouter import ChatOpenRouter
@@ -29,6 +30,27 @@ from aipdf2md.tools import (
 logger = logging.getLogger(__name__)
 
 
+class Method(StrEnum):
+    """Canonical page recognition methods used across the pipeline.
+
+    Members are plain strings (``StrEnum``), so they serialize directly
+    into CSV rows, f-strings and log messages.
+    """
+
+    PARSING = "parsing"  # docling, embedded text layer
+    OCR = "ocr"  # docling with OCR
+    VLM = "vlm"  # VLM transcription
+    FAILED = "failed"  # no method produced an acceptable result
+
+
+_METHOD_DISPLAY: dict[Method, str] = {
+    Method.PARSING: "docling",
+    Method.OCR: "docling+OCR",
+    Method.VLM: "VLM",
+    Method.FAILED: "VLM (failed)",
+}
+
+
 class QualityAssessment(BaseModel):
     """Quality assessment of a single-page conversion result."""
 
@@ -48,6 +70,18 @@ def _narrate(message: str) -> None:
     """
     tqdm.write(message)
     logger.info(message)
+
+
+def _warn(message: str) -> None:
+    """Emit a user-facing warning and mirror it into the log.
+
+    Parameters
+    ----------
+    message : str
+        The warning to show above the progress bar and to log.
+    """
+    tqdm.write(f"WARNING: {message}")
+    logger.warning(message)
 
 
 def judge_quality(
@@ -112,11 +146,12 @@ def convert_page(
     position: int,
     total: int,
     config: DictConfig | None = None,
-) -> tuple[str, str]:
+) -> tuple[str, Method]:
     """Convert one PDF page to Markdown via the deterministic triage chain.
 
     Tries docling, then docling with OCR, then the VLM, keeping the first
     result the LLM judge accepts. Every step is narrated to the user.
+    A page no method recognized is returned with ``Method.FAILED``.
 
     Parameters
     ----------
@@ -134,9 +169,9 @@ def convert_page(
 
     Returns
     -------
-    tuple[str, str]
-        The Markdown text and the conversion method used
-        (``"docling"``, ``"docling+OCR"`` or ``"VLM"``).
+    tuple[str, Method]
+        The Markdown text (or an ``ERROR:`` placeholder) and the canonical
+        recognition method.
     """
     cfg = config if config is not None else load_config()
     path = str(pdf_path)
@@ -153,7 +188,7 @@ def convert_page(
         _narrate(
             f"Page {page} — docling output accepted ({len(text):,} characters)"
         )
-        return text, "docling"
+        return text, Method.PARSING
     _narrate(
         f"Page {page} — text layer rejected ({verdict.reason}); "
         f"escalating to OCR at {cfg.ocr.dpi} DPI"
@@ -167,7 +202,7 @@ def convert_page(
         _narrate(
             f"Page {page} — OCR output accepted ({len(text):,} characters)"
         )
-        return text, "docling+OCR"
+        return text, Method.OCR
     _narrate(
         f"Page {page} — OCR output failed the quality check "
         f"({verdict.reason}); falling back to VLM transcription"
@@ -176,18 +211,18 @@ def convert_page(
     text = vlm_transcribe_page.invoke({"pdf_path": path, "page": page})
     if text.startswith("ERROR:"):
         _narrate(f"Page {page} — VLM transcription failed: {text}")
-    else:
-        _narrate(
-            f"Page {page} — VLM transcription completed "
-            f"({len(text):,} characters)"
-        )
-    return text, "VLM"
+        return text, Method.FAILED
+    _narrate(
+        f"Page {page} — VLM transcription completed ({len(text):,} characters)"
+    )
+    return text, Method.VLM
 
 
 def convert_document(
     pdf_path: str | Path,
     start: int | None = None,
     end: int | None = None,
+    output_path: str | Path | None = None,
     config: DictConfig | None = None,
 ) -> str:
     """Convert a PDF document (or a page range of it) to Markdown.
@@ -203,6 +238,9 @@ def convert_document(
         1-based first page to convert. Defaults to the first page.
     end : int | None, optional
         1-based last page to convert. Defaults to the last page.
+    output_path : str | Path | None, optional
+        Explicit output file path. When omitted, the path is derived from
+        ``processed_data_dir`` via ``make_output_path``.
     config : DictConfig | None, optional
         Agent configuration. When omitted, it is loaded from
         ``config.yaml``.
@@ -230,19 +268,27 @@ def convert_document(
             f"{page_count}-page document: {pdf_path}"
         )
     whole = first == 1 and last == page_count
-    out_path = make_output_path.invoke(
-        {
-            "pdf_path": str(pdf_path),
-            "start": None if whole else first,
-            "end": None if whole else last,
-        }
-    )
+    if output_path is not None:
+        out_path = str(output_path)
+    else:
+        out_path = make_output_path.invoke(
+            {
+                "pdf_path": str(pdf_path),
+                "start": None if whole else first,
+                "end": None if whole else last,
+            }
+        )
     logger.info(
         "converting %s pages %d-%d -> %s", pdf_path, first, last, out_path
     )
 
-    methods: dict[int, str] = {}
-    pages = tqdm(range(first, last + 1), desc="Converting pages", unit="page")
+    methods: dict[int, Method] = {}
+    pages = tqdm(
+        range(first, last + 1),
+        desc=f"Pages of {Path(pdf_path).name}",
+        unit="page",
+        leave=False,
+    )
     for page in pages:
         text, method = convert_page(
             pdf_path,
@@ -251,19 +297,15 @@ def convert_document(
             last - first + 1,
             cfg,
         )
-        stat_method = {"docling": "parsing", "docling+OCR": "ocr"}.get(
-            method, "vlm"
-        )
         log_page_stat(
             cfg.logging.dir,
             Path(pdf_path).name,
             cfg.agent.model,
             cfg.vlm.model,
             page,
-            stat_method,
+            method,
         )
-        if text.startswith("ERROR:"):
-            method = f"{method} (failed)"
+        if method is Method.FAILED:
             text = f"*{text}*"
         methods[page] = method
         save_markdown.invoke(
@@ -282,8 +324,11 @@ def convert_document(
         "",
         "**Conversion method per page:**",
     ]
-    lines += [f"- Page {page}: {method}" for page, method in methods.items()]
-    failed = [p for p, m in methods.items() if m.endswith("(failed)")]
+    lines += [
+        f"- Page {page}: {_METHOD_DISPLAY[method]}"
+        for page, method in methods.items()
+    ]
+    failed = [p for p, m in methods.items() if m is Method.FAILED]
     if failed:
         failed_pages = ", ".join(str(p) for p in failed)
         lines += ["", f"**Failed pages:** {failed_pages}"]
@@ -292,31 +337,89 @@ def convert_document(
     return report
 
 
-def run(
-    pdf_path: str | Path,
-    start: int | None = None,
-    end: int | None = None,
-) -> str:
-    """Convert a PDF file (or a page range of it) into Markdown.
+def convert_queue(config: DictConfig | None = None) -> str:
+    """Convert all PDF files from the configured raw data directory.
 
-    Loads environment variables from ``.env`` (overriding existing ones),
-    configures logging, then runs the deterministic conversion pipeline.
+    Files are filtered by the ``.pdf`` extension; a file that fails
+    inspection produces a warning and is skipped. An outer tqdm bar shows
+    queue progress while each file displays its own pages bar.
 
     Parameters
     ----------
-    pdf_path : str | Path
-        Path to the PDF file.
-    start : int | None, optional
-        1-based first page to convert. Defaults to the first page.
-    end : int | None, optional
-        1-based last page to convert. Defaults to the last page.
+    config : DictConfig | None, optional
+        Agent configuration. When omitted, it is loaded from
+        ``config.yaml``.
 
     Returns
     -------
     str
-        A report with the output path and the method used per page.
+        A summary with the outcome for every queued file.
+    """
+    cfg = config if config is not None else load_config()
+    raw_dir = Path(str(cfg.raw_data_dir))
+    if not raw_dir.is_dir():
+        return f"Error: raw data directory not found: {raw_dir}"
+    pdfs = sorted(raw_dir.glob("*.pdf"))
+    if not pdfs:
+        return f"No PDF files found in {raw_dir}."
+
+    outcomes: list[str] = []
+    for pdf in tqdm(pdfs, desc="Converting files", unit="file"):
+        _narrate(f"Processing {pdf.name}...")
+        info = json.loads(inspect_pdf.invoke({"pdf_path": str(pdf)}))
+        reason = (
+            None
+            if info["exists"] and info["page_count"] > 0
+            else info.get("error") or "file missing or 0 pages"
+        )
+        if reason is not None:
+            _warn(f"skipping {pdf.name}: {reason}")
+            outcomes.append(f"- `{pdf.name}` — skipped ({reason})")
+            continue
+        convert_document(pdf, config=cfg)
+        outcomes.append(f"- `{pdf.name}` — converted")
+
+    summary = "\n".join(["Batch conversion finished:", *outcomes])
+    logger.info("batch finished:\n%s", summary)
+    return summary
+
+
+def run(
+    input_file: str | Path | None = None,
+    output_file: str | Path | None = None,
+    start: int | None = None,
+    end: int | None = None,
+    config_path: str | Path | None = None,
+) -> str:
+    """Convert PDF file(s) into Markdown.
+
+    Loads environment variables from ``.env`` (overriding existing ones),
+    loads the configuration and sets up logging. Without ``input_file``
+    the whole raw data directory is converted in batch mode; with
+    ``input_file`` only that file is converted.
+
+    Parameters
+    ----------
+    input_file : str | Path | None, optional
+        Single PDF to convert. None selects batch mode.
+    output_file : str | Path | None, optional
+        Output Markdown path for single-file mode. When omitted, the path
+        is derived from ``processed_data_dir``.
+    start : int | None, optional
+        1-based first page (single-file mode). Defaults to the first page.
+    end : int | None, optional
+        1-based last page (single-file mode). Defaults to the last page.
+    config_path : str | Path | None, optional
+        Explicit path to ``config.yaml``.
+
+    Returns
+    -------
+    str
+        The conversion report (single file) or batch summary.
     """
     load_env()
-    cfg = load_config()
+    cfg = load_config(config_path)
     setup_logging(cfg.logging.level, cfg.logging.dir)
-    return convert_document(pdf_path, start, end, cfg)
+    if input_file is None:
+        return convert_queue(cfg)
+    return convert_document(input_file, start, end, output_file, cfg)

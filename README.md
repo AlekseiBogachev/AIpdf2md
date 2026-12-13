@@ -18,9 +18,10 @@ first acceptable result:
 The package is importable: the CLI is a thin wrapper, so every module can be
 reused as a building block of a larger multi-agent system.
 
-All conversions — a single page, a page range, or a whole document — run
-through one deterministic Python pipeline: the page loop, the triage chain,
-result assembly and saving are code, not an LLM dialog. The LLM is used only
+All conversions — a single page, a page range, a whole document, or a
+batch of documents — run through one deterministic Python pipeline: the
+file queue and page loop, the triage chain, result assembly and saving are
+code, not an LLM dialog. The LLM is used only
 as a *quality judge* (a single structured-output call per attempt) and as
 the VLM fallback. This keeps long documents reliable: no growing agent
 context, no graph step limits. Each page is appended to the output file
@@ -80,10 +81,16 @@ system packages are required on a typical Linux setup.
 
 ## Configuration
 
-### `.env`
+### `.env` (environment variables)
 
-Loaded at startup with `override=True` (values in `.env` win over already
-exported variables):
+At the start of every run, `load_env()` loads variables from `./.env`
+(the current working directory only — no upward search). **Values from
+`.env` overwrite already exported shell variables with the same name**
+(python-dotenv `override=True`). For example, with
+`export OPENROUTER_API_KEY=old-key` in the shell and
+`OPENROUTER_API_KEY=new-key` in `.env`, the process ends up using
+`new-key`. A missing `.env` is not an error: a warning is logged and the
+existing environment is used as-is.
 
 | Variable | Description |
 |---|---|
@@ -92,9 +99,16 @@ exported variables):
 
 ### `config.yaml`
 
+The configuration is read from `./config.yaml` (current working directory)
+or from the path passed with `-c / --config-path`; if neither exists, the
+CLI exits with an error — no upward search is performed.
+
 ```yaml
 provider_name: openrouter
 base_url: https://openrouter.ai/api/v1
+
+raw_data_dir: ./data/raw           # input PDFs for batch mode
+processed_data_dir: ./data/processed  # default output directory
 
 agent:                 # the LLM that drives the triage workflow
   model: google/gemma-4-31b-it
@@ -136,7 +150,7 @@ statistics file `logs/conversion_stats.csv`:
 | `llm_model` | Judge LLM from `config.yaml` (`agent.model`). |
 | `vlm_model` | VLM from `config.yaml` (`vlm.model`). |
 | `page` | Absolute 1-based page number. |
-| `method` | Recognition method: `parsing`, `ocr` or `vlm`. |
+| `method` | Method the page finished with: `parsing` (docling), `ocr` (docling+OCR), `vlm`, or `failed` (no method produced an acceptable result). |
 | `finished_at` | Page completion timestamp, same format as the log (`2026-12-13 01:34:53,181`). |
 
 Example row:
@@ -147,32 +161,42 @@ stratec-gesac-razvertki-2025.pdf,google/gemma-4-31b-it,google/gemma-4-31b-it,7,v
 
 ## Usage
 
-Convert a whole document (per-page triage, results combined into one file):
+**Batch mode** — convert every PDF in `raw_data_dir` (results go to
+`processed_data_dir`; two progress bars: file queue + pages of the current
+file; files failing inspection are skipped with a warning):
 
 ```sh
-uv run aipdf2md data/raw/stratec-gesac-razvertki-2025.pdf
+uv run aipdf2md
 ```
 
-Convert a page range (1-based, inclusive):
+**Single file** — `-o` is required together with `-i`:
 
 ```sh
-uv run aipdf2md data/raw/stratec-gesac-razvertki-2025.pdf --start 3 --end 5
+uv run aipdf2md -i data/raw/stratec-gesac-razvertki-2025.pdf -o out/razvertki.md
 ```
 
-Convert a single page (a range of one):
+With a page range (1-based, inclusive):
 
 ```sh
-uv run aipdf2md data/raw/stratec-gesac-razvertki-2025.pdf --start 5 --end 5
+uv run aipdf2md -i data/raw/stratec-gesac-razvertki-2025.pdf -o out/pages.md -s 3 -e 5
 ```
 
-`--start` and `--end` may be used independently: only `--start 10` converts
-from page 10 to the end, only `--end 10` converts pages 1-10.
+`--start` and `--end` may be used independently: only `-s 10` converts from
+page 10 to the end, only `-e 10` converts pages 1-10. A single page is a
+range of one (`-s 5 -e 5`). Without `-i`, the `-o`, `-s` and `-e` options
+are ignored (a warning is printed).
 
-Output goes to `data/processed/`:
+Use an alternative configuration file:
 
-- whole document → `data/processed/<name>.md`
-- page range → `data/processed/<name>_pages_<S>-<E>.md`
-- single page → `data/processed/<name>_page_<N>.md`
+```sh
+uv run aipdf2md -c configs/experiment.yaml
+```
+
+Default output naming in `processed_data_dir`:
+
+- whole document → `<name>.md`
+- page range → `<name>_pages_<S>-<E>.md`
+- single page → `<name>_page_<N>.md`
 
 Each page is appended to the output file right after conversion, so an
 interrupted run keeps all finished pages. A tqdm progress bar and status

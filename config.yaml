@@ -1,6 +1,9 @@
 provider_name: openrouter
 base_url: https://openrouter.ai/api/v1
 
+raw_data_dir: ./data/raw
+processed_data_dir: ./data/processed
+
 agent:
   model: google/gemma-4-31b-it
   temperature: 0.0

@@ -1,9 +1,10 @@
-"""Logging setup for AIpdf2md.
+"""Logging setup and conversion statistics for AIpdf2md.
 
-Follows the pattern used in the CaloricContent project: a timestamped log
-file under ``logs/`` with rotation, plus a console handler. The console
-handler is set to WARNING so it does not interfere with the tqdm progress
-bar; user-facing status narration is emitted separately via ``tqdm.write``.
+Each run writes a timestamped rotating log file under ``logs/`` and a
+console handler. The console handler is set to WARNING so it does not
+interfere with the tqdm progress bar; user-facing status narration is
+emitted separately via ``tqdm.write``. Per-page recognition statistics
+accumulate in ``logs/conversion_stats.csv``.
 """
 
 import csv
@@ -104,8 +105,9 @@ def log_page_stat(
     page : int
         Absolute 1-based page number, as shown in the log.
     method : str
-        Recognition method used for the page: ``parsing``, ``ocr`` or
-        ``vlm``.
+        Canonical recognition method the page finished with: ``parsing``,
+        ``ocr``, ``vlm`` or ``failed`` (no method produced an acceptable
+        result).
 
     Returns
     -------
