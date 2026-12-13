@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from tqdm import tqdm
 
 from aipdf2md.config import load_config, load_env
-from aipdf2md.log import setup_logging
+from aipdf2md.log import log_page_stat, setup_logging
 from aipdf2md.prompts import JUDGE_PROMPT
 from aipdf2md.tools import (
     inspect_pdf,
@@ -250,6 +250,17 @@ def convert_document(
             page - first + 1,
             last - first + 1,
             cfg,
+        )
+        stat_method = {"docling": "parsing", "docling+OCR": "ocr"}.get(
+            method, "vlm"
+        )
+        log_page_stat(
+            cfg.logging.dir,
+            Path(pdf_path).name,
+            cfg.agent.model,
+            cfg.vlm.model,
+            page,
+            stat_method,
         )
         if text.startswith("ERROR:"):
             method = f"{method} (failed)"

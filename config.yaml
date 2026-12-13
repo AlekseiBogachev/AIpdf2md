@@ -6,7 +6,7 @@ agent:
   temperature: 0.0
 
 vlm:
-  model: google/gemma-4-31b-it
+  model: google/gemini-4-hydrogen
   temperature: 0.0
   max_tokens: 4096
   dpi: 200

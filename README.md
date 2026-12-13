@@ -127,6 +127,24 @@ request, and the final report. Set `logging.level: DEBUG` in `config.yaml`
 to also capture full judge prompts and converted page texts. The console
 shows only the tqdm progress bar, status narration, and warnings.
 
+In addition, every recognized page appends one row to the cumulative
+statistics file `logs/conversion_stats.csv`:
+
+| Column | Content |
+|---|---|
+| `file` | Name of the processed PDF file. |
+| `llm_model` | Judge LLM from `config.yaml` (`agent.model`). |
+| `vlm_model` | VLM from `config.yaml` (`vlm.model`). |
+| `page` | Absolute 1-based page number. |
+| `method` | Recognition method: `parsing`, `ocr` or `vlm`. |
+| `finished_at` | Page completion timestamp, same format as the log (`2026-12-13 01:34:53,181`). |
+
+Example row:
+
+```csv
+stratec-gesac-razvertki-2025.pdf,google/gemma-4-31b-it,google/gemma-4-31b-it,7,vlm,2026-12-13 01:34:53,181
+```
+
 ## Usage
 
 Convert a whole document (per-page triage, results combined into one file):
