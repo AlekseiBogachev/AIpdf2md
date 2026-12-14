@@ -199,15 +199,16 @@ def _sync_bars(state: PipelineState) -> None:
     """
     global _QUEUE_BAR, _PAGE_BAR
     total_files = len(state["files"])
+    queue_done = state["file_idx"] >= total_files
     if total_files > 1:
         if _QUEUE_BAR is None or _QUEUE_BAR.total != total_files:
             _QUEUE_BAR = tqdm(
                 total=total_files, desc="Converting files", unit="file"
             )
-        _QUEUE_BAR.n = state["file_idx"]
+        _QUEUE_BAR.n = min(state["file_idx"], total_files)
         _QUEUE_BAR.refresh()
     total_pages = state["last"] - state["first"] + 1
-    if state["out_path"] and total_pages > 0:
+    if state["out_path"] and total_pages > 0 and not queue_done:
         desc = f"Pages of {Path(state['files'][state['file_idx']]).name}"
         if (
             _PAGE_BAR is None
@@ -264,7 +265,11 @@ def judge_quality(
     excerpt = text
     if 0 < max_chars < len(excerpt):
         half = max_chars // 2
-        excerpt = excerpt[:half] + "\n...\n" + excerpt[-half:]
+        excerpt = (
+            excerpt[:half]
+            + "\n<<< MIDDLE OF THE PAGE OMITTED FOR LENGTH >>>\n"
+            + excerpt[-half:]
+        )
     prompt = f"{JUDGE_PROMPT}\n\nPage number: {page}\n---\n{excerpt}\n---"
     logger.debug("judge prompt for page %d:\n%s", page, prompt)
     judge = ChatOpenRouter(

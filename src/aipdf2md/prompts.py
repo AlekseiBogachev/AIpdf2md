@@ -15,6 +15,11 @@ or clearly missing the page's main content (e.g. a dense catalog page \
 yielding only a few words). Tables may be imperfect; that alone does not \
 make a result unacceptable as long as the data is readable.
 
+Long texts are shortened for review: the marker
+`<<< MIDDLE OF THE PAGE OMITTED FOR LENGTH >>>` means the middle of the
+page text was cut out by the pipeline. It is NOT a defect of the page —
+never treat this marker as missing or broken content.
+
 Judge ONLY the text between the markers below.
 """
 
@@ -28,5 +33,8 @@ catalog. Transcribe the page content into clean Markdown:
 printed (do not translate or normalize them).
 - Describe meaningful images or diagrams in one short sentence each, \
 in square brackets, e.g. [Image: cross-section of a drill bit].
+- If the page contains no readable text, still describe whatever is \
+visible — images, diagrams, or a blank page — but never return an \
+empty response.
 - Output ONLY the Markdown content, no commentary.
 """
