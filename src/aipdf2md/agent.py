@@ -209,13 +209,17 @@ def _sync_bars(state: PipelineState) -> None:
     total_pages = state["last"] - state["first"] + 1
     if state["out_path"] and total_pages > 0:
         desc = f"Pages of {Path(state['files'][state['file_idx']]).name}"
-        if _PAGE_BAR is None or _PAGE_BAR.total != total_pages:
+        if (
+            _PAGE_BAR is None
+            or _PAGE_BAR.total != total_pages
+            or _PAGE_BAR.desc != desc
+        ):
             if _PAGE_BAR is not None:
                 _PAGE_BAR.close()
             _PAGE_BAR = tqdm(
                 total=total_pages, desc=desc, unit="page", leave=False
             )
-        _PAGE_BAR.n = state["page"] - state["first"]
+        _PAGE_BAR.n = max(state["page"] - state["first"], 0)
         _PAGE_BAR.refresh()
 
 
@@ -380,7 +384,7 @@ def _node_load_file(state: PipelineState) -> dict:
         logger.info("fresh run: removing existing output %s", out_path)
         Path(out_path).unlink()
     logger.info("converting %s pages %d-%d -> %s", pdf, first, last, out_path)
-    return {
+    update = {
         "skip": False,
         "fresh": False,
         "page_count": info["page_count"],
@@ -391,6 +395,8 @@ def _node_load_file(state: PipelineState) -> dict:
         "methods": {},
         "error": "",
     }
+    _sync_bars({**state, **update})
+    return update
 
 
 def _node_parse(state: PipelineState) -> dict:
@@ -551,10 +557,12 @@ def _node_save(state: PipelineState) -> dict:
         page,
         method,
     )
-    return {
+    update = {
         "methods": {**state["methods"], page: method.value},
         "page": page + 1,
     }
+    _sync_bars({**state, **update})
+    return update
 
 
 def _node_next_file(state: PipelineState) -> dict:
@@ -574,13 +582,15 @@ def _node_next_file(state: PipelineState) -> dict:
     if not state["skip"]:
         name = Path(state["files"][state["file_idx"]]).name
         outcomes = [*outcomes, f"- `{name}` — converted"]
-    return {
+    update = {
         "outcomes": outcomes,
         "file_idx": state["file_idx"] + 1,
         "methods": {},
         "skip": False,
         "fresh": True,
     }
+    _sync_bars({**state, **update})
+    return update
 
 
 def _node_finalize(state: PipelineState) -> dict:
