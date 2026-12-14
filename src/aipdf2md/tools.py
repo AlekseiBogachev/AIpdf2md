@@ -215,19 +215,45 @@ def vlm_transcribe_page(pdf_path: str, page: int) -> str:
         cfg.vlm.model,
         cfg.vlm.dpi,
     )
-    try:
-        response = vlm.invoke([message])
-    except Exception as exc:  # noqa: BLE001 - surfaced to the agent as-is
-        logger.exception(
-            "vlm_transcribe_page: VLM request failed page %d", page
+    for attempt in (1, 2):
+        try:
+            response = vlm.invoke([message])
+        except Exception as exc:  # noqa: BLE001 - surfaced to the agent
+            logger.exception(
+                "vlm_transcribe_page: VLM request failed page %d", page
+            )
+            return f"ERROR: VLM request failed for page {page}: {exc}"
+        content = response.content
+        if isinstance(content, list):
+            content = "".join(
+                block.get("text", "")
+                for block in content
+                if isinstance(block, dict)
+            )
+        text = str(content).strip()
+        finish_reason = response.response_metadata.get("finish_reason", "?")
+        logger.info(
+            "vlm_transcribe_page: page %d attempt %d -> %d characters "
+            "(finish_reason=%s)",
+            page,
+            attempt,
+            len(text),
+            finish_reason,
         )
-        return f"ERROR: VLM request failed for page {page}: {exc}"
-    text = str(response.content).strip()
-    logger.info(
-        "vlm_transcribe_page: page %d -> %d characters", page, len(text)
+        if text:
+            logger.debug("vlm_transcribe_page page %d output:\n%s", page, text)
+            return text
+        logger.warning(
+            "vlm_transcribe_page: empty response for page %d "
+            "(attempt %d, finish_reason=%s)",
+            page,
+            attempt,
+            finish_reason,
+        )
+    return (
+        f"ERROR: VLM returned an empty response for page {page} "
+        "after 2 attempts"
     )
-    logger.debug("vlm_transcribe_page page %d output:\n%s", page, text)
-    return text
 
 
 @tool

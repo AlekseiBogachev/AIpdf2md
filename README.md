@@ -184,7 +184,8 @@ ocr:
 
 judge:
   max_chars: 8000      # truncation limit for texts sent to the quality
-                       # judge; 0 disables truncation
+                       # judge; 0 disables truncation (the cut is marked
+                       # explicitly, the judge is told to ignore the marker)
 
 logging:
   level: INFO          # log level for the log file
@@ -194,6 +195,18 @@ checkpoint_path: data/interim/checkpoints.sqlite
                        # SQLite DB with LangGraph run checkpoints
                        # (see "Checkpoints & resume")
 ```
+
+**A note on VLM empty responses.** Reasoning-style models may spend the
+whole `max_tokens` budget on hidden reasoning and return *empty* content;
+providers can also return empty responses on cold starts or mid-stream
+failures (see [OpenRouter error docs](https://openrouter.ai/docs/api_reference/errors-and-debugging)).
+The pipeline retries an empty VLM response once and then marks the page
+`failed` (an `*ERROR: ...*` placeholder is written, the run continues).
+Each VLM call logs its `finish_reason` — if you see empty responses with
+`finish_reason=length`, increase `vlm.max_tokens` or switch `vlm.model`
+to a non-reasoning vision model. A page that fails every method lands in
+the report's "Failed pages" list and can be re-converted later with a
+single-file run over just those pages.
 
 ### Logging
 
