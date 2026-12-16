@@ -31,6 +31,8 @@ def setup_logging(
     level: str = "INFO",
     log_dir: str | Path = "logs",
     logger_name: str = "aipdf2md",
+    max_bytes: int = 10 * 2**20,
+    backup_count: int = 5,
 ) -> Path:
     """Configure root logging to a timestamped file and the console.
 
@@ -42,6 +44,10 @@ def setup_logging(
         Directory for log files. Created if missing.
     logger_name : str, optional
         Name suffix used in the log file name.
+    max_bytes : int, optional
+        Log file rotation threshold in bytes (default: 10 MiB).
+    backup_count : int, optional
+        Number of rotated log files to keep.
 
     Returns
     -------
@@ -60,8 +66,8 @@ def setup_logging(
     console.setLevel(logging.WARNING)
     file_handler = logging.handlers.RotatingFileHandler(
         logs_file_path,
-        maxBytes=10 * 2**20,
-        backupCount=5,
+        maxBytes=max_bytes,
+        backupCount=backup_count,
         encoding="utf-8",
     )
 

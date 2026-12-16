@@ -141,12 +141,12 @@ _PAGE_BAR: tqdm | None = None
 
 
 def _cfg() -> DictConfig:
-    """Return the cached agent configuration, loading it on first call.
+    """Return the cached configuration, loading it on first call.
 
     Returns
     -------
     DictConfig
-        The agent configuration.
+        The configuration.
     """
     global _CFG
     if _CFG is None:
@@ -258,7 +258,7 @@ def judge_quality(
     page : int
         1-based page number the text belongs to.
     config : DictConfig | None, optional
-        Agent configuration. When omitted, the cached/injected one is
+        The configuration. When omitted, the cached/injected one is
         used, falling back to ``config.yaml``.
 
     Returns
@@ -279,9 +279,9 @@ def judge_quality(
     prompt = f"{JUDGE_PROMPT}\n\nPage number: {page}\n---\n{excerpt}\n---"
     logger.debug("judge prompt for page %d:\n%s", page, prompt)
     judge = ChatOpenAI(
-        model=cfg.agent.model,
-        temperature=cfg.agent.temperature,
-        base_url=cfg.base_url,
+        model=cfg.judge.model,
+        temperature=cfg.judge.temperature,
+        base_url=cfg.provider.base_url,
     ).with_structured_output(QualityAssessment)
     try:
         verdict = judge.invoke(prompt)
@@ -321,7 +321,7 @@ def _node_init_queue(state: PipelineState) -> dict:
     if state["input_file"] is not None:
         files = [state["input_file"]]
     else:
-        raw_dir = Path(str(cfg.raw_data_dir))
+        raw_dir = Path(str(cfg.paths.raw_dir))
         if not raw_dir.is_dir():
             return {
                 "files": [],
@@ -588,7 +588,7 @@ def _node_save(state: PipelineState) -> dict:
     log_page_stat(
         cfg.logging.dir,
         Path(pdf).name,
-        cfg.agent.model,
+        cfg.judge.model,
         cfg.vlm.model,
         page,
         method,
@@ -842,7 +842,7 @@ def run(
         Single PDF to convert. None selects batch mode.
     output_file : str | Path | None, optional
         Output Markdown path for single-file mode. When omitted, the path
-        is derived from ``processed_data_dir``.
+        is derived from ``paths.processed_dir``.
     start : int | None, optional
         1-based first page (single-file mode). Defaults to the first page.
     end : int | None, optional
@@ -859,7 +859,7 @@ def run(
         Write each converted page to its own Markdown file instead of
         appending all pages to one output file. ``output_file`` then
         names the pages directory in single-file mode; batch mode writes
-        to ``<processed_data_dir>/<stem>_pages/``. Fresh runs overwrite
+        to ``<paths.processed_dir>/<stem>_pages/``. Fresh runs overwrite
         the pages of the converted range and never delete other files.
 
     Returns
@@ -870,8 +870,13 @@ def run(
     load_env()
     cfg = load_config(config_path)
     _set_cfg(cfg)
-    setup_logging(cfg.logging.level, cfg.logging.dir)
-    checkpoint_path = Path(str(cfg.checkpoint_path))
+    setup_logging(
+        cfg.logging.level,
+        cfg.logging.dir,
+        max_bytes=cfg.logging.max_bytes,
+        backup_count=cfg.logging.backup_count,
+    )
+    checkpoint_path = Path(str(cfg.paths.checkpoint))
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
 
     thread_id = _thread_id(input_file, output_file, start, end, split_pages)

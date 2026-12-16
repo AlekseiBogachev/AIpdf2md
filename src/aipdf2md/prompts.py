@@ -1,4 +1,4 @@
-"""Prompts for the AIpdf2md agent. All prompts are written in English only."""
+"""Prompts for the AIpdf2md workflow (English only)."""
 
 JUDGE_PROMPT = """\
 You are a quality judge for PDF-to-Markdown conversion results. The \

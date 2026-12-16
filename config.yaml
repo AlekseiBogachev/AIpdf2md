@@ -1,26 +1,32 @@
-base_url: https://openrouter.ai/api/v1  # any OpenAI-compatible endpoint
+# OpenAI-compatible provider shared by all LLM/VLM calls.
+# The API key is read from OPENAI_API_KEY (.env), never from this file.
+provider:
+  base_url: https://openrouter.ai/api/v1
 
-raw_data_dir: ./data/raw
-processed_data_dir: ./data/processed
+paths:
+  raw_dir: ./data/raw                          # input PDFs for batch mode
+  processed_dir: ./data/processed              # final Markdown output
+  checkpoint: data/interim/checkpoints.sqlite  # LangGraph run checkpoints
 
-agent:
+judge:                     # quality-judge LLM (the only LLM in the pipeline)
   model: google/gemma-4-31b-it
   temperature: 0.0
+  max_chars: 0             # truncation limit for texts sent to the judge;
+                           # 0 = no truncation
 
-vlm:
+vlm:                       # vision model, last-resort page transcription
   model: google/gemini-4-hydrogen
   temperature: 0.0
-  max_tokens: 4096
-  dpi: 200
+  max_tokens: null         # client-side cap on output tokens;
+                           # null = no cap (the model's own limit applies)
+  dpi: 200                 # rasterization resolution for page images
+  retries: 3               # total attempts per page (1 = no retries)
 
 ocr:
-  dpi: 300
-
-judge:
-  max_chars: 8000
+  dpi: 300                 # rasterization resolution used by docling OCR
 
 logging:
-  level: INFO
-  dir: logs
-
-checkpoint_path: data/interim/checkpoints.sqlite
+  level: INFO              # log level for the log file
+  dir: logs                # directory for timestamped log files
+  max_bytes: 10485760      # log file rotation threshold, bytes (10 MiB)
+  backup_count: 5          # number of rotated log files to keep
