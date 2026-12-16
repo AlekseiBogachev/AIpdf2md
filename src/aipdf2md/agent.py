@@ -15,7 +15,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TypedDict
 
-from langchain_openrouter import ChatOpenRouter
+from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from omegaconf import DictConfig
@@ -278,7 +278,7 @@ def judge_quality(
         )
     prompt = f"{JUDGE_PROMPT}\n\nPage number: {page}\n---\n{excerpt}\n---"
     logger.debug("judge prompt for page %d:\n%s", page, prompt)
-    judge = ChatOpenRouter(
+    judge = ChatOpenAI(
         model=cfg.agent.model,
         temperature=cfg.agent.temperature,
         base_url=cfg.base_url,

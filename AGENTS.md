@@ -47,13 +47,15 @@ AI agent that parses PDF documents into Markdown text files, later used to build
 ## Intended stack (deps already declared, code not yet written)
 
 - **docling** + **pypdfium2** for PDF parsing/conversion — prefer these over adding new PDF libraries.
-- **LangChain** with `langchain-openrouter` / `langchain-openai` for LLM/VLM calls.
+- **LangChain** with `langchain-openai` for LLM/VLM calls — any
+  OpenAI-compatible provider via `base_url` in `config.yaml`; the API key
+  is read from `OPENAI_API_KEY`.
 - LangChain/LangGraph docs: query the `docs-langchain` and `reference-langchain` MCP servers instead of relying on prior knowledge — pinned deps (`langchain>=1.6`) are newer than model training data. For docling, use context7 (`/docling-project/docling`).
 - Root `config.yaml` (uncommitted WIP) selects provider/model; nothing reads it yet.
 
 ## Environment
 
-- `.env` provides `OPENROUTER_API_KEY` and HTTP(S)/ALL proxy vars. The proxy breaks `uvx`-launched processes — `opencode.jsonc` wraps the arxiv MCP server in `env -u ALL_PROXY -u all_proxy` for this reason. If a spawned tool fails on network, suspect the proxy first. Remote MCP servers (HTTPS) work through the proxy fine; only local `uvx` processes needed `ALL_PROXY` stripped.
+- `.env` provides `OPENAI_API_KEY` and HTTP(S)/ALL proxy vars. The proxy breaks `uvx`-launched processes — `opencode.jsonc` wraps the arxiv MCP server in `env -u ALL_PROXY -u all_proxy` for this reason. If a spawned tool fails on network, suspect the proxy first. Remote MCP servers (HTTPS) work through the proxy fine; only local `uvx` processes needed `ALL_PROXY` stripped.
 
 ## Layout
 

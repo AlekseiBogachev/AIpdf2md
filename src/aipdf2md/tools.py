@@ -160,7 +160,7 @@ def vlm_transcribe_page(pdf_path: str, page: int) -> str:
     """Rasterize a PDF page and transcribe it into Markdown with a VLM.
 
     The page image is sent to the vision-language model configured in
-    ``config.yaml`` via OpenRouter.
+    ``config.yaml`` via an OpenAI-compatible provider.
 
     Parameters
     ----------
@@ -195,9 +195,9 @@ def vlm_transcribe_page(pdf_path: str, page: int) -> str:
         "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
     )
 
-    from langchain_openrouter import ChatOpenRouter
+    from langchain_openai import ChatOpenAI
 
-    vlm = ChatOpenRouter(
+    vlm = ChatOpenAI(
         model=cfg.vlm.model,
         temperature=cfg.vlm.temperature,
         max_tokens=cfg.vlm.max_tokens,

@@ -10,8 +10,8 @@ first acceptable result:
 
 1. **docling** (no OCR) — fast text-layer extraction.
 2. **docling + OCR** — for pages with a missing or broken text layer.
-3. **VLM via OpenRouter** — the page is rasterized and transcribed by a
-   vision-language model as a last resort.
+3. **VLM via an OpenAI-compatible provider** — the page is rasterized and
+   transcribed by a vision-language model as a last resort.
 
 ## Architecture
 
@@ -124,7 +124,7 @@ resets all runs.
 |---|---|
 | `inspect_pdf` | Checks that the PDF exists and returns its page count (pypdfium2). |
 | `parse_page_docling` | Parses one page with docling into Markdown, with or without OCR. |
-| `vlm_transcribe_page` | Rasterizes a page (pypdfium2) and transcribes it with a VLM via OpenRouter. |
+| `vlm_transcribe_page` | Rasterizes a page (pypdfium2) and transcribes it with a VLM via an OpenAI-compatible provider. |
 | `make_output_path` | Builds the default output path under `data/processed/`. |
 | `make_pages_dir` | Builds the default per-page output directory under `data/processed/` for `--split-pages` batch mode. |
 | `make_page_path` | Builds the zero-padded `page_<NNN>.md` file path for one page in `--split-pages` mode. |
@@ -137,7 +137,7 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/):
 ```sh
 git clone <repo-url> && cd AIpdf2md
 uv sync
-cp .env.example .env   # then put your OpenRouter key into .env
+cp .env.example .env   # then put your provider API key into .env
 ```
 
 OCR uses the engine bundled with docling (RapidOCR by default); no extra
@@ -151,14 +151,14 @@ At the start of every run, `load_env()` loads variables from `./.env`
 (the current working directory only — no upward search). **Values from
 `.env` overwrite already exported shell variables with the same name**
 (python-dotenv `override=True`). For example, with
-`export OPENROUTER_API_KEY=old-key` in the shell and
-`OPENROUTER_API_KEY=new-key` in `.env`, the process ends up using
+`export OPENAI_API_KEY=old-key` in the shell and
+`OPENAI_API_KEY=new-key` in `.env`, the process ends up using
 `new-key`. A missing `.env` is not an error: a warning is logged and the
 existing environment is used as-is.
 
 | Variable | Description |
 |---|---|
-| `OPENROUTER_API_KEY` | **Required.** API key for OpenRouter. |
+| `OPENAI_API_KEY` | **Required.** API key for the OpenAI-compatible provider selected by `base_url`. |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | Optional proxy settings. |
 
 ### `config.yaml`
@@ -167,9 +167,13 @@ The configuration is read from `./config.yaml` (current working directory)
 or from the path passed with `-c / --config-path`; if neither exists, the
 CLI exits with an error — no upward search is performed.
 
+The pipeline talks to **any OpenAI-compatible endpoint**: point `base_url`
+at your provider (OpenRouter, vLLM, LM Studio, DeepSeek, official
+OpenAI, …) and put its API key into `OPENAI_API_KEY`. Both the judge LLM
+and the VLM use this endpoint.
+
 ```yaml
-provider_name: openrouter
-base_url: https://openrouter.ai/api/v1
+base_url: https://openrouter.ai/api/v1  # any OpenAI-compatible endpoint
 
 raw_data_dir: ./data/raw           # input PDFs for batch mode
 processed_data_dir: ./data/processed  # default output directory
@@ -204,7 +208,7 @@ checkpoint_path: data/interim/checkpoints.sqlite
 **A note on VLM empty responses.** Reasoning-style models may spend the
 whole `max_tokens` budget on hidden reasoning and return *empty* content;
 providers can also return empty responses on cold starts or mid-stream
-failures (see [OpenRouter error docs](https://openrouter.ai/docs/api_reference/errors-and-debugging)).
+failures (see, for example, the [OpenRouter error docs](https://openrouter.ai/docs/api_reference/errors-and-debugging)).
 The pipeline retries an empty VLM response once and then marks the page
 `failed` (an `*ERROR: ...*` placeholder is written, the run continues).
 Each VLM call logs its `finish_reason` — if you see empty responses with
