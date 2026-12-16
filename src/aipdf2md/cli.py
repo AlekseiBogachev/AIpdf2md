@@ -23,7 +23,8 @@ import click
     "-o",
     type=click.Path(exists=False, path_type=Path),
     default=None,
-    help="Output Markdown path. Required when --input-file is given.",
+    help="Output Markdown path (pages directory with --split-pages). "
+    "Required when --input-file is given.",
 )
 @click.option(
     "--start",
@@ -38,6 +39,15 @@ import click
     type=click.IntRange(min=1),
     default=None,
     help="1-based last page to convert (only with --input-file).",
+)
+@click.option(
+    "--split-pages",
+    is_flag=True,
+    default=False,
+    help="Write each converted page to its own Markdown file instead of "
+    "one combined file. With --input-file, --output-file names the pages "
+    "directory; in batch mode pages go to "
+    "<processed_data_dir>/<name>_pages/.",
 )
 @click.option(
     "--config-path",
@@ -57,6 +67,7 @@ def cli(
     output_file: Path | None,
     start: int | None,
     end: int | None,
+    split_pages: bool,
     config_path: Path | None,
     resume: bool,
 ) -> None:
@@ -85,6 +96,7 @@ def cli(
             end=end if input_file is not None else None,
             config_path=config_path,
             resume=resume,
+            split_pages=split_pages,
         )
     except FileNotFoundError as exc:
         raise click.ClickException(str(exc)) from exc

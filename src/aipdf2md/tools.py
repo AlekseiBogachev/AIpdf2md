@@ -293,6 +293,56 @@ def make_output_path(
 
 
 @tool
+def make_pages_dir(pdf_path: str) -> str:
+    """Build the default per-page output directory for a PDF file.
+
+    Parameters
+    ----------
+    pdf_path : str
+        Path to the source PDF file.
+
+    Returns
+    -------
+    str
+        Directory path under the configured ``processed_data_dir``:
+        ``<stem>_pages``. Used in split-pages mode, where each converted
+        page is written to its own Markdown file.
+    """
+    output = (
+        Path(str(_cfg().processed_data_dir)) / f"{Path(pdf_path).stem}_pages"
+    )
+    logger.info("make_pages_dir: %s -> %s", pdf_path, output)
+    return str(output)
+
+
+@tool
+def make_page_path(output_dir: str, page: int, page_count: int) -> str:
+    """Build the Markdown file path for a single page in split-pages mode.
+
+    The page number is zero-padded to the width of the document's page
+    count, so the per-page files sort naturally (``page_007.md`` for a
+    150-page document).
+
+    Parameters
+    ----------
+    output_dir : str
+        Directory holding the per-page Markdown files.
+    page : int
+        Absolute 1-based page number.
+    page_count : int
+        Total page count of the source document; sets the padding width.
+
+    Returns
+    -------
+    str
+        ``<output_dir>/page_<NNN>.md``.
+    """
+    path = Path(output_dir) / f"page_{page:0{len(str(page_count))}d}.md"
+    logger.info("make_page_path: page %d -> %s", page, path)
+    return str(path)
+
+
+@tool
 def save_markdown(text: str, output_path: str, append: bool = False) -> str:
     """Save Markdown text to a file.
 
@@ -331,5 +381,7 @@ ALL_TOOLS = [
     parse_page_docling,
     vlm_transcribe_page,
     make_output_path,
+    make_pages_dir,
+    make_page_path,
     save_markdown,
 ]

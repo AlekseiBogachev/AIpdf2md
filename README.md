@@ -26,7 +26,9 @@ per attempt) and as the VLM fallback. The graph state is **checkpointed
 between nodes** with `SqliteSaver`, so a crashed run resumes from the last
 checkpoint (see [Checkpoints & resume](#checkpoints--resume)). Each page
 is appended to the output file right after conversion — an interrupted run
-never loses finished work. A tqdm progress bar and expert status narration
+never loses finished work (with `--split-pages`, each page is written to
+its own Markdown file instead of being appended to a single one). A tqdm
+progress bar and expert status narration
 show the pipeline's decisions in real time; every step is also written to
 a log file under `logs/`.
 
@@ -38,7 +40,7 @@ flowchart TD
     LOAD -->|skip: warning| NEXTF[next_file]
     LOAD -->|ok| PARSE["parse: docling, no OCR"]
     PARSE --> JUDGE{judge: LLM verdict}
-    JUDGE -->|acceptable| SAVE["save: append page (idempotent) + CSV"]
+    JUDGE -->|acceptable| SAVE["save: write page (idempotent) + CSV"]
     JUDGE -->|reject| POCR["parse_ocr: docling + OCR"]
     POCR --> JUDGE
     JUDGE -->|reject again| VLM[vlm: VLM transcription]
@@ -66,7 +68,8 @@ checkpointed **between graph nodes** into the SQLite database configured
 by `checkpoint_path` in `config.yaml` (default
 `data/interim/checkpoints.sqlite`; package `langgraph-checkpoint-sqlite`).
 Every command line maps to a deterministic **thread id** — think of it as
-a save-slot name: repeating the same command targets the same slot.
+a save-slot name: repeating the same command targets the same slot
+(`--split-pages` included, so split and combined runs never share one).
 
 - A normal run always starts fresh (existing output is overwritten).
 - A crashed or interrupted run (Ctrl+C, `kill -9`, power loss) is resumed
@@ -123,6 +126,8 @@ resets all runs.
 | `parse_page_docling` | Parses one page with docling into Markdown, with or without OCR. |
 | `vlm_transcribe_page` | Rasterizes a page (pypdfium2) and transcribes it with a VLM via OpenRouter. |
 | `make_output_path` | Builds the default output path under `data/processed/`. |
+| `make_pages_dir` | Builds the default per-page output directory under `data/processed/` for `--split-pages` batch mode. |
+| `make_page_path` | Builds the zero-padded `page_<NNN>.md` file path for one page in `--split-pages` mode. |
 | `save_markdown` | Writes or appends Markdown to a file. |
 
 ## Installation
@@ -249,6 +254,9 @@ Every user scenario (all commands run from the project root):
 | From page 10 to the end | `uv run aipdf2md -i data/raw/catalog.pdf -o out/tail.md -s 10` |
 | First 10 pages | `uv run aipdf2md -i data/raw/catalog.pdf -o out/head.md -e 10` |
 | Resume a single-file run | `uv run aipdf2md -i data/raw/catalog.pdf -o out/catalog.md --resume` |
+| Single file, one Markdown file per page | `uv run aipdf2md -i data/raw/catalog.pdf -o out/catalog_pages --split-pages` |
+| Batch: one Markdown file per page | `uv run aipdf2md --split-pages` |
+| Resume a split run | `uv run aipdf2md -i data/raw/catalog.pdf -o out/catalog_pages --split-pages --resume` |
 | Alternative config file | `uv run aipdf2md -c configs/experiment.yaml` |
 | LangSmith tracing | `LANGSMITH_TRACING=true LANGSMITH_API_KEY=... uv run aipdf2md` |
 
@@ -256,13 +264,25 @@ Batch mode details: results go to `processed_data_dir`; two progress bars
 (file queue + pages of the current file); files failing inspection are
 skipped with a warning. `--start`/`--end` are 1-based and inclusive; each
 may be used independently. Without `-i`, the `-o`, `-s` and `-e` options
-are ignored (a warning is printed).
+are ignored (a warning is printed); `--split-pages` applies to every file
+in the queue.
 
 Default output naming in `processed_data_dir`:
 
 - whole document → `<name>.md`
 - page range → `<name>_pages_<S>-<E>.md`
 - single page → `<name>_page_<N>.md`
+
+With `--split-pages`, each converted page is written to its own file
+instead: `-o` names the pages directory in single-file mode (e.g.
+`out/catalog_pages/page_005.md`), and batch mode uses
+`<processed_data_dir>/<name>_pages/page_<NNN>.md`. Page numbers are
+absolute (page 50 of the document is always `page_050.md`) and zero-padded
+to the width of the document's page count, so the files sort naturally.
+Each page file starts with the same `## Page N` heading as the combined
+output. Fresh runs never delete existing page files: pages of the
+converted range are overwritten, files outside the range are left
+untouched.
 
 Each page is appended to the output file right after conversion, so an
 interrupted run keeps all finished pages. A tqdm progress bar and status

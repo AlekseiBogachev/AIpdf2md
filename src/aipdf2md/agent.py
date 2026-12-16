@@ -28,6 +28,8 @@ from aipdf2md.prompts import JUDGE_PROMPT
 from aipdf2md.tools import (
     inspect_pdf,
     make_output_path,
+    make_page_path,
+    make_pages_dir,
     parse_page_docling,
     save_markdown,
     set_config,
@@ -87,6 +89,9 @@ class PipelineState(TypedDict):
         Single-file mode parameters; ``input_file=None`` selects batch.
     start, end : int | None
         Requested page range (None = document bounds).
+    split_pages : bool
+        Whether each converted page is written to its own Markdown file
+        (``--split-pages``); ``out_path`` is then the pages directory.
     skip : bool
         Whether the current file is being skipped.
     fresh : bool
@@ -114,6 +119,7 @@ class PipelineState(TypedDict):
     output_file: str | None
     start: int | None
     end: int | None
+    split_pages: bool
     skip: bool
     fresh: bool
     error: str
@@ -363,6 +369,24 @@ def _node_load_file(state: PipelineState) -> dict:
             f"invalid page range {first}-{last} for a "
             f"{info['page_count']}-page document"
         )
+
+    whole = first == 1 and last == info["page_count"]
+    out_path = ""
+    if reason is None:
+        if state["output_file"] is not None:
+            out_path = str(state["output_file"])
+        elif state["split_pages"]:
+            out_path = make_pages_dir.invoke({"pdf_path": pdf})
+        else:
+            out_path = make_output_path.invoke(
+                {
+                    "pdf_path": pdf,
+                    "start": None if whole else first,
+                    "end": None if whole else last,
+                }
+            )
+        if state["split_pages"] and Path(out_path).is_file():
+            reason = f"output path is an existing file: {out_path}"
     if reason is not None:
         _warn(f"skipping {name}: {reason}")
         return {
@@ -374,18 +398,9 @@ def _node_load_file(state: PipelineState) -> dict:
             "error": reason if state["input_file"] is not None else "",
         }
 
-    whole = first == 1 and last == info["page_count"]
-    if state["output_file"] is not None:
-        out_path = str(state["output_file"])
-    else:
-        out_path = make_output_path.invoke(
-            {
-                "pdf_path": pdf,
-                "start": None if whole else first,
-                "end": None if whole else last,
-            }
-        )
-    if state["fresh"] and Path(out_path).exists():
+    # Split mode never deletes anything: pages of the converted range are
+    # overwritten, page files outside the range are left untouched.
+    if not state["split_pages"] and state["fresh"] and Path(out_path).exists():
         logger.info("fresh run: removing existing output %s", out_path)
         Path(out_path).unlink()
     logger.info("converting %s pages %d-%d -> %s", pdf, first, last, out_path)
@@ -518,9 +533,12 @@ def _node_vlm(state: PipelineState) -> dict:
 def _node_save(state: PipelineState) -> dict:
     """Save the current page and record statistics.
 
-    The write is idempotent: if the page heading already exists in the
-    output file (a node re-execution after a crash mid-save), the write
-    is skipped so resumed runs never duplicate pages.
+    The write is idempotent: in the default mode, if the page heading
+    already exists in the output file (a node re-execution after a crash
+    mid-save), the write is skipped so resumed runs never duplicate
+    pages; in split-pages mode each page is written to its own
+    ``page_<NNN>.md`` file with an overwriting write, which is
+    idempotent by construction.
 
     Parameters
     ----------
@@ -539,12 +557,25 @@ def _node_save(state: PipelineState) -> dict:
     out_path = Path(state["out_path"])
 
     heading = f"## Page {page}\n"
-    if out_path.exists() and heading in out_path.read_text(encoding="utf-8"):
+    body = f"*{state['text']}*" if method is Method.FAILED else state["text"]
+    if state["split_pages"]:
+        page_path = make_page_path.invoke(
+            {
+                "output_dir": str(out_path),
+                "page": page,
+                "page_count": state["page_count"],
+            }
+        )
+        save_markdown.invoke(
+            {
+                "text": f"{heading}\n{body}",
+                "output_path": page_path,
+                "append": False,
+            }
+        )
+    elif out_path.exists() and heading in out_path.read_text(encoding="utf-8"):
         _narrate(f"Page {page} — already saved, skipping write")
     else:
-        body = (
-            f"*{state['text']}*" if method is Method.FAILED else state["text"]
-        )
         save_markdown.invoke(
             {
                 "text": f"{heading}\n{body}",
@@ -586,11 +617,16 @@ def _node_next_file(state: PipelineState) -> dict:
     outcomes = state["outcomes"]
     if not state["skip"]:
         name = Path(state["files"][state["file_idx"]]).name
-        outcomes = [*outcomes, f"- `{name}` — converted"]
+        line = f"- `{name}` — converted"
+        if state["split_pages"]:
+            line += f" (per-page files in `{state['out_path']}/`)"
+        outcomes = [*outcomes, line]
+    # ``methods`` is intentionally not reset here: ``load_file`` clears it
+    # when the next file starts, and ``finalize`` still needs the last
+    # file's mapping for the single-file report.
     update = {
         "outcomes": outcomes,
         "file_idx": state["file_idx"] + 1,
-        "methods": {},
         "skip": False,
         "fresh": True,
     }
@@ -615,12 +651,17 @@ def _node_finalize(state: PipelineState) -> dict:
     if state["error"]:
         report = f"Error: {state['error']}"
     elif state["input_file"] is not None:
+        converted = "has been converted to Markdown"
+        out_label = "**Output path:**"
+        if state["split_pages"]:
+            converted += ", one Markdown file per page"
+            out_label = "**Pages directory:**"
         lines = [
             f"The PDF file `{state['input_file']}` (pages "
             f"{state['first']}-{state['last']} of {state['page_count']}) "
-            "has been converted to Markdown.",
+            f"{converted}.",
             "",
-            f"**Output path:** `{state['out_path']}`",
+            f"{out_label} `{state['out_path']}`",
             "",
             "**Conversion method per page:**",
         ]
@@ -747,6 +788,7 @@ def _thread_id(
     output_file: str | Path | None,
     start: int | None,
     end: int | None,
+    split_pages: bool = False,
 ) -> str:
     """Derive a deterministic checkpoint thread id from the invocation.
 
@@ -760,13 +802,18 @@ def _thread_id(
         First page of the range.
     end : int | None
         Last page of the range.
+    split_pages : bool
+        Per-page output mode; part of the key so split and combined
+        runs never share a checkpoint thread.
 
     Returns
     -------
     str
         A stable thread id for ``--resume``.
     """
-    key = "|".join(str(part) for part in (input_file, output_file, start, end))
+    key = "|".join(
+        str(part) for part in (input_file, output_file, start, end, split_pages)
+    )
     digest = hashlib.sha1(key.encode()).hexdigest()[:16]
     return f"aipdf2md-{digest}"
 
@@ -778,6 +825,7 @@ def run(
     end: int | None = None,
     config_path: str | Path | None = None,
     resume: bool = False,
+    split_pages: bool = False,
 ) -> str:
     """Convert PDF file(s) into Markdown.
 
@@ -807,6 +855,12 @@ def run(
         parameters, so a crashed run is resumed by repeating the same
         command with ``--resume``. Without ``--resume`` the run always
         starts fresh (existing output is overwritten).
+    split_pages : bool, optional
+        Write each converted page to its own Markdown file instead of
+        appending all pages to one output file. ``output_file`` then
+        names the pages directory in single-file mode; batch mode writes
+        to ``<processed_data_dir>/<stem>_pages/``. Fresh runs overwrite
+        the pages of the converted range and never delete other files.
 
     Returns
     -------
@@ -820,7 +874,7 @@ def run(
     checkpoint_path = Path(str(cfg.checkpoint_path))
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
 
-    thread_id = _thread_id(input_file, output_file, start, end)
+    thread_id = _thread_id(input_file, output_file, start, end, split_pages)
     config = {"configurable": {"thread_id": thread_id}}
     initial: PipelineState = {
         "files": [],
@@ -839,6 +893,7 @@ def run(
         "output_file": str(output_file) if output_file is not None else None,
         "start": start,
         "end": end,
+        "split_pages": split_pages,
         "skip": False,
         "fresh": True,
         "error": "",
