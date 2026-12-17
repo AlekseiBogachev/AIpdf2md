@@ -9,16 +9,22 @@ paths:
   checkpoint: data/interim/checkpoints.sqlite  # LangGraph run checkpoints
 
 judge:                     # quality-judge LLM (the only LLM in the pipeline)
-  model: google/gemma-4-31b-it
+  model: google/gemini-3.5-flash-lite
   temperature: 0.0
-  max_chars: 0             # truncation limit for texts sent to the judge;
+  max_chars: 10000         # truncation limit for texts sent to the judge;
                            # 0 = no truncation
+  max_tokens: 1024         # hard cap on the verdict generation — a runaway
+                           # response dies here, not at the model's 128K ceiling
+  timeout: 120             # per-request timeout, seconds
+  max_retries: 0           # client-side retries (0 = fail fast and escalate)
 
 vlm:                       # vision model, last-resort page transcription
   model: google/gemini-4-hydrogen
   temperature: 0.0
-  max_tokens: null         # client-side cap on output tokens;
-                           # null = no cap (the model's own limit applies)
+  max_tokens: 16384        # client-side cap on output tokens (the largest
+                           # observed pages, ~25K chars, need roughly
+                           # 8-12K tokens); null = no cap (the model's own
+                           # limit applies — runaway risk)
   dpi: 200                 # rasterization resolution for page images
   retries: 3               # total attempts per page (1 = no retries)
 

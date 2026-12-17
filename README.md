@@ -186,17 +186,23 @@ paths:
                                 # (see "Checkpoints & resume")
 
 judge:                   # quality-judge LLM (the only LLM in the pipeline)
-  model: google/gemma-4-31b-it
+  model: google/gemini-3.5-flash-lite
   temperature: 0.0
-  max_chars: 0           # truncation limit for texts sent to the judge;
+  max_chars: 10000       # truncation limit for texts sent to the judge;
                          # 0 disables truncation (the cut is marked
                          # explicitly, the judge is told to ignore the marker)
+  max_tokens: 1024       # hard cap on the verdict generation — a runaway
+                         # response dies here instead of the model's ceiling
+  timeout: 120           # per-request timeout, seconds
+  max_retries: 0         # client-side retries (0 = fail fast and escalate)
 
 vlm:                     # the vision model used for the last-resort fallback
-  model: google/gemma-4-31b-it
+  model: google/gemini-4-hydrogen
   temperature: 0.0
-  max_tokens: null       # client-side cap on the response length; null = no
-                         # cap (the model's own output token limit applies)
+  max_tokens: 16384      # client-side cap on the response length (the
+                         # largest observed pages, ~25K chars, need roughly
+                         # 8-12K tokens); null = no cap — the model's own
+                         # output limit applies (runaway risk)
   dpi: 200               # rasterization resolution for page images sent to the VLM
   retries: 3             # total attempts per page on empty responses
                          # (1 = no retries)
@@ -233,10 +239,10 @@ single-file run over just those pages.
 output token limit (`finish_reason=length`), the truncated Markdown is
 kept as-is — the page is *not* marked failed — but a `WARNING:` is
 printed to the console and written to the log, so treat such pages as
-incomplete. With `vlm.max_tokens: null` the only cap is the model's own
-output token limit; if that is still too small for a page, switch
-`vlm.model` to a vision model with a larger output limit and re-run the
-affected files.
+incomplete. If the configured `vlm.max_tokens` is too small for a page,
+raise it (or set it to `null` so the model's own output limit applies) or
+switch `vlm.model` to a vision model with a larger output limit, then
+re-run the affected files.
 
 ### Logging
 
@@ -263,7 +269,7 @@ statistics file `logs/conversion_stats.csv`:
 Example row:
 
 ```csv
-stratec-gesac-razvertki-2025.pdf,google/gemma-4-31b-it,google/gemma-4-31b-it,7,vlm,2026-12-13 01:34:53,181
+stratec-gesac-razvertki-2025.pdf,google/gemini-3.5-flash-lite,google/gemini-4-hydrogen,7,vlm,2026-12-13 01:34:53,181
 ```
 
 ## Usage
@@ -330,5 +336,6 @@ AIpdf2md/
 ├── config.yaml         # provider / paths / judge / VLM / OCR / logging
 ├── .env                # secrets (gitignored), see .env.example
 ├── pyproject.toml      # project metadata and dependencies (uv)
+├── requirements.txt    # pip-compatible export of the lockfile (uv export)
 └── ruff.toml           # lint + format configuration
 ```

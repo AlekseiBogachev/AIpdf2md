@@ -27,6 +27,10 @@ An LLM-powered conversion workflow that parses PDF documents into Markdown text 
 - The user may write in any language, but agents must ALWAYS think/reason in English.
 - Docstrings use NumPy style (also enforced by ruff `D` rules).
 - Docstrings and all Markdown documentation are always written in English.
+- After ANY change to code or configuration files, ALWAYS update the
+  corresponding docstrings and the corresponding entries in README.md in the
+  same change — documentation must never drift from the actual state of the
+  project.
 - This is a standalone project. Documentation, docstrings and comments must
   NOT reference other projects. Allowed references: libraries and their
   documentation, and publications (web, arXiv).
@@ -51,7 +55,7 @@ An LLM-powered conversion workflow that parses PDF documents into Markdown text 
 - **LangChain** with `langchain-openai` for LLM/VLM calls — any
   OpenAI-compatible provider via `provider.base_url` in `config.yaml`; the API key
   is read from `OPENAI_API_KEY`.
-- LangChain/LangGraph docs: query the `docs-langchain` and `reference-langchain` MCP servers instead of relying on prior knowledge — pinned deps (`langchain>=1.6`) are newer than model training data. For docling, use context7 (`/docling-project/docling`).
+- LangChain/LangGraph docs: query the `docs-langchain` and `reference-langchain` MCP servers instead of relying on prior knowledge — pinned deps (`langchain-openai>=1.8`, `langgraph>=1.3`) are newer than model training data. For docling, use context7 (`/docling-project/docling`).
 - Root `config.yaml` selects provider/model; it is loaded and validated against
   the dataclass schema by `config.py` at startup.
 

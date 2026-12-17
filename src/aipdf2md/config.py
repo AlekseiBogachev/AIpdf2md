@@ -32,7 +32,10 @@ class JudgeConfig:
 
     model: str = MISSING
     temperature: float = 0.0
-    max_chars: int = 0
+    max_chars: int = 10000
+    max_tokens: int = 1024
+    timeout: float = 120.0
+    max_retries: int = 0
 
 
 @dataclass
@@ -41,7 +44,7 @@ class VlmConfig:
 
     model: str = MISSING
     temperature: float = 0.0
-    max_tokens: int | None = None
+    max_tokens: int | None = 16384
     dpi: int = 200
     retries: int = 3
 

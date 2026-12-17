@@ -248,8 +248,12 @@ def judge_quality(
 
     The judge is a single structured-output call. Texts longer than
     ``judge.max_chars`` from the configuration are truncated symmetrically
-    (head + tail); ``max_chars: 0`` disables truncation. Judge failures
-    are treated as "unacceptable" so the triage chain escalates.
+    (head + tail); ``max_chars: 0`` disables truncation. The call is
+    capped at ``judge.max_tokens`` output tokens and fails fast
+    (``judge.timeout``, ``judge.max_retries``), so a runaway or stalled
+    generation escalates within seconds-to-minutes instead of streaming
+    up to the model's output ceiling. Judge failures are treated as
+    "unacceptable" so the triage chain escalates.
 
     Parameters
     ----------
@@ -282,6 +286,9 @@ def judge_quality(
         model=cfg.judge.model,
         temperature=cfg.judge.temperature,
         base_url=cfg.provider.base_url,
+        max_tokens=cfg.judge.max_tokens,
+        timeout=cfg.judge.timeout,
+        max_retries=cfg.judge.max_retries,
     ).with_structured_output(QualityAssessment)
     try:
         verdict = judge.invoke(prompt)
