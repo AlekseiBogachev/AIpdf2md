@@ -1,17 +1,17 @@
 # AIpdf2md
 
-An AI agent that converts PDF documents into clean Markdown files for
-subsequent use in RAG systems. It is designed for technical documents with
-complex layouts (tables, images) and possibly corrupted text layers, such as
-the STRATEC tooling catalogs.
+An LLM-powered conversion workflow that turns PDF documents into clean
+Markdown files for subsequent use in RAG systems. It is designed for
+technical documents with complex layouts (tables, images) and possibly
+corrupted text layers, such as the STRATEC tooling catalogs.
 
-The agent processes each page through a quality triage chain and keeps the
-first acceptable result:
+The workflow processes each page through a quality triage chain and keeps
+the first acceptable result:
 
 1. **docling** (no OCR) — fast text-layer extraction.
 2. **docling + OCR** — for pages with a missing or broken text layer.
-3. **VLM via OpenRouter** — the page is rasterized and transcribed by a
-   vision-language model as a last resort.
+3. **VLM via an OpenAI-compatible provider** — the page is rasterized and
+   transcribed by a vision-language model as a last resort.
 
 ## Architecture
 
@@ -26,7 +26,9 @@ per attempt) and as the VLM fallback. The graph state is **checkpointed
 between nodes** with `SqliteSaver`, so a crashed run resumes from the last
 checkpoint (see [Checkpoints & resume](#checkpoints--resume)). Each page
 is appended to the output file right after conversion — an interrupted run
-never loses finished work. A tqdm progress bar and expert status narration
+never loses finished work (with `--split-pages`, each page is written to
+its own Markdown file instead of being appended to a single one). A tqdm
+progress bar and status narration
 show the pipeline's decisions in real time; every step is also written to
 a log file under `logs/`.
 
@@ -38,7 +40,7 @@ flowchart TD
     LOAD -->|skip: warning| NEXTF[next_file]
     LOAD -->|ok| PARSE["parse: docling, no OCR"]
     PARSE --> JUDGE{judge: LLM verdict}
-    JUDGE -->|acceptable| SAVE["save: append page (idempotent) + CSV"]
+    JUDGE -->|acceptable| SAVE["save: write page (idempotent) + CSV"]
     JUDGE -->|reject| POCR["parse_ocr: docling + OCR"]
     POCR --> JUDGE
     JUDGE -->|reject again| VLM[vlm: VLM transcription]
@@ -53,20 +55,21 @@ flowchart TD
 | Module | Responsibility |
 |---|---|
 | `aipdf2md.cli` | Thin click CLI; entry point only, no business logic. |
-| `aipdf2md.agent` | LangGraph pipeline: `build_pipeline()` (compiled graph, embeddable as a subgraph), `run()` entry point, LLM quality judge, tqdm progress and status narration. |
+| `aipdf2md.pipeline` | LangGraph pipeline: `build_pipeline()` (compiled graph, embeddable as a subgraph), `run()` entry point, LLM quality judge, tqdm progress and status narration. |
 | `aipdf2md.tools` | LangChain `@tool` functions used by the pipeline; importable for multi-agent systems. |
 | `aipdf2md.prompts` | All LLM/VLM/judge prompts (English only). |
-| `aipdf2md.config` | `config.yaml` and `.env` loading (omegaconf + dotenv). |
+| `aipdf2md.config` | `config.yaml` and `.env` loading (omegaconf structured config + dotenv). |
 | `aipdf2md.log` | Logging setup and CSV conversion statistics under `logs/`. |
 
 ## Checkpoints & resume
 
 The pipeline state (file queue, current file/page, per-page methods) is
 checkpointed **between graph nodes** into the SQLite database configured
-by `checkpoint_path` in `config.yaml` (default
+by `paths.checkpoint` in `config.yaml` (default
 `data/interim/checkpoints.sqlite`; package `langgraph-checkpoint-sqlite`).
 Every command line maps to a deterministic **thread id** — think of it as
-a save-slot name: repeating the same command targets the same slot.
+a save-slot name: repeating the same command targets the same slot
+(`--split-pages` included, so split and combined runs never share one).
 
 - A normal run always starts fresh (existing output is overwritten).
 - A crashed or interrupted run (Ctrl+C, `kill -9`, power loss) is resumed
@@ -93,8 +96,8 @@ with SqliteSaver.from_conn_string("data/interim/checkpoints.sqlite") as cp:
 ```
 
 Note: the checkpoint DB is a single-writer sqlite file — run one
-`aipdf2md` process per `checkpoint_path` at a time. Old threads accumulate
-in the DB; deleting the file (or pointing `checkpoint_path` elsewhere)
+`aipdf2md` process per `paths.checkpoint` at a time. Old threads accumulate
+in the DB; deleting the file (or pointing `paths.checkpoint` elsewhere)
 resets all runs.
 
 ## Why LangGraph
@@ -121,8 +124,10 @@ resets all runs.
 |---|---|
 | `inspect_pdf` | Checks that the PDF exists and returns its page count (pypdfium2). |
 | `parse_page_docling` | Parses one page with docling into Markdown, with or without OCR. |
-| `vlm_transcribe_page` | Rasterizes a page (pypdfium2) and transcribes it with a VLM via OpenRouter. |
-| `make_output_path` | Builds the default output path under `data/processed/`. |
+| `vlm_transcribe_page` | Rasterizes a page (pypdfium2) and transcribes it with a VLM via an OpenAI-compatible provider. |
+| `make_output_path` | Builds the default output path under `paths.processed_dir`. |
+| `make_pages_dir` | Builds the default per-page output directory under `paths.processed_dir` for `--split-pages` batch mode. |
+| `make_page_path` | Builds the zero-padded `page_<NNN>.md` file path for one page in `--split-pages` mode. |
 | `save_markdown` | Writes or appends Markdown to a file. |
 
 ## Installation
@@ -132,7 +137,7 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/):
 ```sh
 git clone <repo-url> && cd AIpdf2md
 uv sync
-cp .env.example .env   # then put your OpenRouter key into .env
+cp .env.example .env   # then put your provider API key into .env
 ```
 
 OCR uses the engine bundled with docling (RapidOCR by default); no extra
@@ -146,14 +151,14 @@ At the start of every run, `load_env()` loads variables from `./.env`
 (the current working directory only — no upward search). **Values from
 `.env` overwrite already exported shell variables with the same name**
 (python-dotenv `override=True`). For example, with
-`export OPENROUTER_API_KEY=old-key` in the shell and
-`OPENROUTER_API_KEY=new-key` in `.env`, the process ends up using
+`export OPENAI_API_KEY=old-key` in the shell and
+`OPENAI_API_KEY=new-key` in `.env`, the process ends up using
 `new-key`. A missing `.env` is not an error: a warning is logged and the
 existing environment is used as-is.
 
 | Variable | Description |
 |---|---|
-| `OPENROUTER_API_KEY` | **Required.** API key for OpenRouter. |
+| `OPENAI_API_KEY` | **Required.** API key for the OpenAI-compatible provider selected by `provider.base_url`. |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | Optional proxy settings. |
 
 ### `config.yaml`
@@ -162,45 +167,67 @@ The configuration is read from `./config.yaml` (current working directory)
 or from the path passed with `-c / --config-path`; if neither exists, the
 CLI exits with an error — no upward search is performed.
 
+The pipeline talks to **any OpenAI-compatible endpoint**: point
+`provider.base_url` at your provider (OpenRouter, vLLM, LM Studio,
+DeepSeek, official OpenAI, …) and put its API key into `OPENAI_API_KEY`.
+Both the judge LLM and the VLM use this endpoint.
+
 ```yaml
-provider_name: openrouter
-base_url: https://openrouter.ai/api/v1
+# OpenAI-compatible provider shared by all LLM/VLM calls.
+# The API key is read from OPENAI_API_KEY (.env), never from this file.
+provider:
+  base_url: https://openrouter.ai/api/v1
 
-raw_data_dir: ./data/raw           # input PDFs for batch mode
-processed_data_dir: ./data/processed  # default output directory
+paths:
+  raw_dir: ./data/raw           # input PDFs for batch mode
+  processed_dir: ./data/processed  # default output directory
+  checkpoint: data/interim/checkpoints.sqlite
+                                # SQLite DB with LangGraph run checkpoints
+                                # (see "Checkpoints & resume")
 
-agent:                 # the LLM that drives the triage workflow
-  model: google/gemma-4-31b-it
+judge:                   # quality-judge LLM (the only LLM in the pipeline)
+  model: google/gemini-3.5-flash-lite
   temperature: 0.0
+  max_chars: 10000       # truncation limit for texts sent to the judge;
+                         # 0 disables truncation (the cut is marked
+                         # explicitly, the judge is told to ignore the marker)
+  max_tokens: 1024       # hard cap on the verdict generation — a runaway
+                         # response dies here instead of the model's ceiling
+  timeout: 120           # per-request timeout, seconds
+  max_retries: 0         # client-side retries (0 = fail fast and escalate)
 
-vlm:                   # the vision model used for the last-resort fallback
-  model: google/gemma-4-31b-it
+vlm:                     # the vision model used for the last-resort fallback
+  model: google/gemini-4-hydrogen
   temperature: 0.0
-  max_tokens: 4096
-  dpi: 200             # rasterization resolution for page images sent to the VLM
+  max_tokens: 16384      # client-side cap on the response length (the
+                         # largest observed pages, ~25K chars, need roughly
+                         # 8-12K tokens); null = no cap — the model's own
+                         # output limit applies (runaway risk)
+  dpi: 200               # rasterization resolution for page images sent to the VLM
+  retries: 3             # total attempts per page on empty responses
+                         # (1 = no retries)
 
 ocr:
-  dpi: 300             # rasterization resolution used by docling OCR
-
-judge:
-  max_chars: 8000      # truncation limit for texts sent to the quality
-                       # judge; 0 disables truncation (the cut is marked
-                       # explicitly, the judge is told to ignore the marker)
+  dpi: 300               # rasterization resolution used by docling OCR
 
 logging:
-  level: INFO          # log level for the log file
-  dir: logs            # directory for timestamped log files
-
-checkpoint_path: data/interim/checkpoints.sqlite
-                       # SQLite DB with LangGraph run checkpoints
-                       # (see "Checkpoints & resume")
+  level: INFO            # log level for the log file
+  dir: logs              # directory for timestamped log files
+  max_bytes: 10485760    # log file rotation threshold, bytes (10 MiB)
+  backup_count: 5        # number of rotated log files to keep
 ```
+
+The keys are validated against a schema when the file is loaded: an
+unknown key (e.g. a typo) fails at startup, and the two keys without
+defaults — `judge.model` and `vlm.model` — are reported as missing. Every
+other key may be omitted and takes the default shown above.
 
 **A note on VLM empty responses.** Reasoning-style models may spend the
 whole `max_tokens` budget on hidden reasoning and return *empty* content;
 providers can also return empty responses on cold starts or mid-stream
-failures (see [OpenRouter error docs](https://openrouter.ai/docs/api_reference/errors-and-debugging)).
-The pipeline retries an empty VLM response once and then marks the page
+failures (see, for example, the [OpenRouter error docs](https://openrouter.ai/docs/api_reference/errors-and-debugging)).
+The pipeline retries an empty VLM response (`vlm.retries` attempts in
+total) and then marks the page
 `failed` (an `*ERROR: ...*` placeholder is written, the run continues).
 Each VLM call logs its `finish_reason` — if you see empty responses with
 `finish_reason=length`, increase `vlm.max_tokens` or switch `vlm.model`
@@ -208,11 +235,21 @@ to a non-reasoning vision model. A page that fails every method lands in
 the report's "Failed pages" list and can be re-converted later with a
 single-file run over just those pages.
 
+**A note on truncated VLM responses.** If a response is cut off at the
+output token limit (`finish_reason=length`), the truncated Markdown is
+kept as-is — the page is *not* marked failed — but a `WARNING:` is
+printed to the console and written to the log, so treat such pages as
+incomplete. If the configured `vlm.max_tokens` is too small for a page,
+raise it (or set it to `null` so the model's own output limit applies) or
+switch `vlm.model` to a vision model with a larger output limit, then
+re-run the affected files.
+
 ### Logging
 
 Every run creates a timestamped log file under `logs/`
-(e.g. `logs/2026_12_13T01_30_00-aipdf2md.log`, rotated at 10 MB × 5
-backups). It records every tool call, every LLM judge verdict and VLM
+(e.g. `logs/2026_12_13T01_30_00-aipdf2md.log`, rotated at
+`logging.max_bytes` × `logging.backup_count` backups — 10 MiB × 5 by
+default). It records every tool call, every LLM judge verdict and VLM
 request, and the final report. Set `logging.level: DEBUG` in `config.yaml`
 to also capture full judge prompts and converted page texts. The console
 shows only the tqdm progress bar, status narration, and warnings.
@@ -223,7 +260,7 @@ statistics file `logs/conversion_stats.csv`:
 | Column | Content |
 |---|---|
 | `file` | Name of the processed PDF file. |
-| `llm_model` | Judge LLM from `config.yaml` (`agent.model`). |
+| `llm_model` | Judge LLM from `config.yaml` (`judge.model`). |
 | `vlm_model` | VLM from `config.yaml` (`vlm.model`). |
 | `page` | Absolute 1-based page number. |
 | `method` | Method the page finished with: `parsing` (docling), `ocr` (docling+OCR), `vlm`, or `failed` (no method produced an acceptable result). |
@@ -232,7 +269,7 @@ statistics file `logs/conversion_stats.csv`:
 Example row:
 
 ```csv
-stratec-gesac-razvertki-2025.pdf,google/gemma-4-31b-it,google/gemma-4-31b-it,7,vlm,2026-12-13 01:34:53,181
+stratec-gesac-razvertki-2025.pdf,google/gemini-3.5-flash-lite,google/gemini-4-hydrogen,7,vlm,2026-12-13 01:34:53,181
 ```
 
 ## Usage
@@ -241,7 +278,7 @@ Every user scenario (all commands run from the project root):
 
 | Scenario | Command |
 |---|---|
-| Batch: every PDF in `raw_data_dir` | `uv run aipdf2md` |
+| Batch: every PDF in `paths.raw_dir` | `uv run aipdf2md` |
 | **Resume** batch after a crash | `uv run aipdf2md --resume` |
 | Single file (`-o` required with `-i`) | `uv run aipdf2md -i data/raw/catalog.pdf -o out/catalog.md` |
 | Single file, page range | `uv run aipdf2md -i data/raw/catalog.pdf -o out/pages.md -s 3 -e 5` |
@@ -249,40 +286,56 @@ Every user scenario (all commands run from the project root):
 | From page 10 to the end | `uv run aipdf2md -i data/raw/catalog.pdf -o out/tail.md -s 10` |
 | First 10 pages | `uv run aipdf2md -i data/raw/catalog.pdf -o out/head.md -e 10` |
 | Resume a single-file run | `uv run aipdf2md -i data/raw/catalog.pdf -o out/catalog.md --resume` |
+| Single file, one Markdown file per page | `uv run aipdf2md -i data/raw/catalog.pdf -o out/catalog_pages --split-pages` |
+| Batch: one Markdown file per page | `uv run aipdf2md --split-pages` |
+| Resume a split run | `uv run aipdf2md -i data/raw/catalog.pdf -o out/catalog_pages --split-pages --resume` |
 | Alternative config file | `uv run aipdf2md -c configs/experiment.yaml` |
 | LangSmith tracing | `LANGSMITH_TRACING=true LANGSMITH_API_KEY=... uv run aipdf2md` |
 
-Batch mode details: results go to `processed_data_dir`; two progress bars
+Batch mode details: results go to `paths.processed_dir`; two progress bars
 (file queue + pages of the current file); files failing inspection are
 skipped with a warning. `--start`/`--end` are 1-based and inclusive; each
 may be used independently. Without `-i`, the `-o`, `-s` and `-e` options
-are ignored (a warning is printed).
+are ignored (a warning is printed); `--split-pages` applies to every file
+in the queue.
 
-Default output naming in `processed_data_dir`:
+Default output naming in `paths.processed_dir`:
 
 - whole document → `<name>.md`
 - page range → `<name>_pages_<S>-<E>.md`
 - single page → `<name>_page_<N>.md`
 
+With `--split-pages`, each converted page is written to its own file
+instead: `-o` names the pages directory in single-file mode (e.g.
+`out/catalog_pages/page_005.md`), and batch mode uses
+`<paths.processed_dir>/<name>_pages/page_<NNN>.md`. Page numbers are
+absolute (page 50 of the document is always `page_050.md`) and zero-padded
+to the width of the document's page count, so the files sort naturally.
+Each page file starts with the same `## Page N` heading as the combined
+output. Fresh runs never delete existing page files: pages of the
+converted range are overwritten, files outside the range are left
+untouched.
+
 Each page is appended to the output file right after conversion, so an
 interrupted run keeps all finished pages. A tqdm progress bar and status
 narration (in English) show the triage decisions live; the final report
 lists the output path and the conversion method used per page (docling,
-docling+OCR, or VLM).
+docling+OCR, VLM, or VLM (failed)).
 
 ## Repository layout
 
 ```
 AIpdf2md/
-├── src/aipdf2md/       # the package: cli, agent, tools, prompts, config, log
+├── src/aipdf2md/       # the package: cli, pipeline, tools, prompts, config, log
 ├── data/
 │   ├── raw/            # source PDFs (gitignored)
 │   ├── interim/        # intermediate files: checkpoints.sqlite (gitignored)
 │   └── processed/      # final Markdown output (gitignored)
 ├── notebooks/          # Jupyter experiments
 ├── logs/               # run logs (gitignored)
-├── config.yaml         # agent / VLM / OCR configuration
+├── config.yaml         # provider / paths / judge / VLM / OCR / logging
 ├── .env                # secrets (gitignored), see .env.example
 ├── pyproject.toml      # project metadata and dependencies (uv)
+├── requirements.txt    # pip-compatible export of the lockfile (uv export)
 └── ruff.toml           # lint + format configuration
 ```

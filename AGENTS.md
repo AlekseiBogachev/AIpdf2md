@@ -1,22 +1,23 @@
 # AGENTS.md
 
-AI agent that parses PDF documents into Markdown text files, later used to build a RAG system. Early stage: `src/aipdf2md/` contains only an empty `__init__.py` — there is no app entrypoint, no tests, and no CI yet.
+An LLM-powered conversion workflow that parses PDF documents into Markdown text files, later used to build a RAG system. There are no tests and no CI yet.
 
 ## Architecture
 
 - `src/aipdf2md/cli.py` — CLI entry point (click). Must stay THIN: interface only,
   no business logic — implementation always lives in separate modules. This keeps
-  the agent usable both as a standalone utility and as importable modules inside
+  the workflow usable both as a standalone utility and as importable modules inside
   larger multi-agent systems.
-- `src/aipdf2md/tools.py` — agent tools (LangChain `@tool` functions).
+- `src/aipdf2md/tools.py` — pipeline tools (LangChain `@tool` functions).
 - `src/aipdf2md/prompts.py` — all LLM/VLM prompts. Prompts are written in English only.
-- `src/aipdf2md/agent.py` — conversion pipeline orchestration: a LangGraph
+- `src/aipdf2md/pipeline.py` — conversion workflow orchestration: a LangGraph
   `StateGraph` (file queue, quality triage, LLM judge) checkpointed with
-  `SqliteSaver` (DB path from `checkpoint_path` in `config.yaml`, default
+  `SqliteSaver` (DB path from `paths.checkpoint` in `config.yaml`, default
   `data/interim/checkpoints.sqlite`), resumable via `--resume`;
   tqdm progress and status narration.
-- `src/aipdf2md/config.py` — `config.yaml` loading (omegaconf).
-- `src/aipdf2md/log.py` — logging setup (module `logging`, files under `logs/`).
+- `src/aipdf2md/config.py` — `config.yaml` loading (omegaconf, dataclass schema validation).
+- `src/aipdf2md/log.py` — logging setup (module `logging`, files under `logs/`)
+  and per-page CSV statistics (`logs/conversion_stats.csv`).
 - `.env` is loaded at startup with `override=True` (existing env vars are overwritten).
 - pypdf may be added ONLY if a needed operation is unsupported by docling/pypdfium2;
   such additions must be explicitly reported.
@@ -26,6 +27,10 @@ AI agent that parses PDF documents into Markdown text files, later used to build
 - The user may write in any language, but agents must ALWAYS think/reason in English.
 - Docstrings use NumPy style (also enforced by ruff `D` rules).
 - Docstrings and all Markdown documentation are always written in English.
+- After ANY change to code or configuration files, ALWAYS update the
+  corresponding docstrings and the corresponding entries in README.md in the
+  same change — documentation must never drift from the actual state of the
+  project.
 - This is a standalone project. Documentation, docstrings and comments must
   NOT reference other projects. Allowed references: libraries and their
   documentation, and publications (web, arXiv).
@@ -44,20 +49,23 @@ AI agent that parses PDF documents into Markdown text files, later used to build
     ```
 - No typechecker or test framework configured.
 
-## Intended stack (deps already declared, code not yet written)
+## Stack
 
 - **docling** + **pypdfium2** for PDF parsing/conversion — prefer these over adding new PDF libraries.
-- **LangChain** with `langchain-openrouter` / `langchain-openai` for LLM/VLM calls.
-- LangChain/LangGraph docs: query the `docs-langchain` and `reference-langchain` MCP servers instead of relying on prior knowledge — pinned deps (`langchain>=1.6`) are newer than model training data. For docling, use context7 (`/docling-project/docling`).
-- Root `config.yaml` (uncommitted WIP) selects provider/model; nothing reads it yet.
+- **LangChain** with `langchain-openai` for LLM/VLM calls — any
+  OpenAI-compatible provider via `provider.base_url` in `config.yaml`; the API key
+  is read from `OPENAI_API_KEY`.
+- LangChain/LangGraph docs: query the `docs-langchain` and `reference-langchain` MCP servers instead of relying on prior knowledge — pinned deps (`langchain-openai>=1.8`, `langgraph>=1.3`) are newer than model training data. For docling, use context7 (`/docling-project/docling`).
+- Root `config.yaml` selects provider/model; it is loaded and validated against
+  the dataclass schema by `config.py` at startup.
 
 ## Environment
 
-- `.env` provides `OPENROUTER_API_KEY` and HTTP(S)/ALL proxy vars. The proxy breaks `uvx`-launched processes — `opencode.jsonc` wraps the arxiv MCP server in `env -u ALL_PROXY -u all_proxy` for this reason. If a spawned tool fails on network, suspect the proxy first. Remote MCP servers (HTTPS) work through the proxy fine; only local `uvx` processes needed `ALL_PROXY` stripped.
+- `.env` provides `OPENAI_API_KEY` and HTTP(S)/ALL proxy vars. The proxy breaks `uvx`-launched processes — `opencode.jsonc` wraps the arxiv MCP server in `env -u ALL_PROXY -u all_proxy` for this reason. If a spawned tool fails on network, suspect the proxy first. Remote MCP servers (HTTPS) work through the proxy fine; only local `uvx` processes needed `ALL_PROXY` stripped.
 
 ## Layout
 
-- `data/` — data processed by the agent (gitignored `*`): `data/raw/` — source PDFs (Russian STRATEC tooling catalogs), `data/interim/` — intermediate temp files the agent may create during processing, `data/processed/` — final Markdown output. `logs/` is also gitignored.
+- `data/` — data processed by the workflow (gitignored `*`): `data/raw/` — source PDFs (Russian STRATEC tooling catalogs), `data/interim/` — intermediate temp files the workflow may create during processing, `data/processed/` — final Markdown output. `logs/` is also gitignored.
 - Source PDFs can have very complex layouts (tables, images) and corrupted text layers — don't assume plain text extraction works.
 - `tmp/` — temporary files and drafts that will NEVER be added to the repo. Do NOT inspect its contents or make notes about files from it unless the user explicitly asks.
 - `notebooks/` — for Jupyter experiments (jupyterlab is a dev dependency).

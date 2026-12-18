@@ -1,7 +1,7 @@
-"""Tools for the AIpdf2md agent.
+"""Tools for the AIpdf2md conversion workflow.
 
-Each function is exposed to the agent as a LangChain ``@tool``. Heavy
-third-party imports (docling, pypdfium2) are deferred to first use.
+Each function is a LangChain ``@tool`` invoked by the pipeline nodes.
+Heavy third-party imports (docling, pypdfium2) are deferred to first use.
 """
 
 import base64
@@ -13,6 +13,7 @@ from pathlib import Path
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import tool
 from omegaconf import DictConfig
+from tqdm import tqdm
 
 from aipdf2md.config import load_config
 from aipdf2md.prompts import VLM_PROMPT
@@ -24,12 +25,12 @@ _CONVERTERS: dict[bool, object] = {}
 
 
 def _cfg() -> DictConfig:
-    """Return the cached agent configuration, loading it on first call.
+    """Return the cached configuration, loading it on first call.
 
     Returns
     -------
     DictConfig
-        The agent configuration.
+        The configuration.
     """
     global _CONFIG
     if _CONFIG is None:
@@ -106,7 +107,7 @@ def inspect_pdf(pdf_path: str) -> str:
     try:
         with pdfium.PdfDocument(str(path)) as pdf:
             page_count = len(pdf)
-    except Exception as exc:  # noqa: BLE001 - surfaced to the agent as-is
+    except Exception as exc:  # noqa: BLE001 - surfaced to the caller as-is
         logger.exception("inspect_pdf: failed to read %s", pdf_path)
         return json.dumps({"exists": True, "page_count": 0, "error": str(exc)})
     logger.info("inspect_pdf: %s has %d pages", pdf_path, page_count)
@@ -141,7 +142,7 @@ def parse_page_docling(pdf_path: str, page: int, use_ocr: bool) -> str:
     converter = _get_converter(use_ocr)
     try:
         result = converter.convert(str(pdf_path), page_range=(page, page))
-    except Exception as exc:  # noqa: BLE001 - surfaced to the agent as-is
+    except Exception as exc:  # noqa: BLE001 - surfaced to the caller as-is
         logger.exception("parse_page_docling failed on page %d", page)
         return f"ERROR: docling failed on page {page}: {exc}"
     text = result.document.export_to_markdown()
@@ -160,7 +161,10 @@ def vlm_transcribe_page(pdf_path: str, page: int) -> str:
     """Rasterize a PDF page and transcribe it into Markdown with a VLM.
 
     The page image is sent to the vision-language model configured in
-    ``config.yaml`` via OpenRouter.
+    ``config.yaml`` via an OpenAI-compatible provider. If the response is
+    cut off at the output token limit (``finish_reason=length``), the
+    truncated Markdown is still returned, but a warning is printed to the
+    console and written to the log.
 
     Parameters
     ----------
@@ -185,7 +189,7 @@ def vlm_transcribe_page(pdf_path: str, page: int) -> str:
         with pdfium.PdfDocument(str(pdf_path)) as pdf:
             bitmap = pdf[page - 1].render(scale=cfg.vlm.dpi / 72)
             image = bitmap.to_pil()
-    except Exception as exc:  # noqa: BLE001 - surfaced to the agent as-is
+    except Exception as exc:  # noqa: BLE001 - surfaced to the caller as-is
         logger.exception("vlm_transcribe_page: render failed on page %d", page)
         return f"ERROR: failed to render page {page}: {exc}"
 
@@ -195,13 +199,13 @@ def vlm_transcribe_page(pdf_path: str, page: int) -> str:
         "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
     )
 
-    from langchain_openrouter import ChatOpenRouter
+    from langchain_openai import ChatOpenAI
 
-    vlm = ChatOpenRouter(
+    vlm = ChatOpenAI(
         model=cfg.vlm.model,
         temperature=cfg.vlm.temperature,
         max_tokens=cfg.vlm.max_tokens,
-        base_url=cfg.base_url,
+        base_url=cfg.provider.base_url,
     )
     message = HumanMessage(
         content=[
@@ -215,10 +219,10 @@ def vlm_transcribe_page(pdf_path: str, page: int) -> str:
         cfg.vlm.model,
         cfg.vlm.dpi,
     )
-    for attempt in (1, 2):
+    for attempt in range(1, cfg.vlm.retries + 1):
         try:
             response = vlm.invoke([message])
-        except Exception as exc:  # noqa: BLE001 - surfaced to the agent
+        except Exception as exc:  # noqa: BLE001 - surfaced to the caller
             logger.exception(
                 "vlm_transcribe_page: VLM request failed page %d", page
             )
@@ -241,6 +245,16 @@ def vlm_transcribe_page(pdf_path: str, page: int) -> str:
             finish_reason,
         )
         if text:
+            if finish_reason == "length":
+                msg = (
+                    f"vlm_transcribe_page: page {page} of {pdf_path} was "
+                    "truncated at the output token limit "
+                    "(finish_reason=length); the Markdown is incomplete. "
+                    "Raise vlm.max_tokens or switch vlm.model to a model "
+                    "with a larger output limit."
+                )
+                tqdm.write(f"WARNING: {msg}")
+                logger.warning(msg)
             logger.debug("vlm_transcribe_page page %d output:\n%s", page, text)
             return text
         logger.warning(
@@ -252,7 +266,7 @@ def vlm_transcribe_page(pdf_path: str, page: int) -> str:
         )
     return (
         f"ERROR: VLM returned an empty response for page {page} "
-        "after 2 attempts"
+        f"after {cfg.vlm.retries} attempts"
     )
 
 
@@ -276,7 +290,7 @@ def make_output_path(
     Returns
     -------
     str
-        Path under the configured ``processed_data_dir``:
+        Path under the configured ``paths.processed_dir``:
         ``<stem>.md`` for a whole document, ``<stem>_page_<N>.md`` for a
         single page and ``<stem>_pages_<S>-<E>.md`` for a page range.
     """
@@ -287,9 +301,59 @@ def make_output_path(
         name = f"{stem}_page_{start}.md"
     else:
         name = f"{stem}_pages_{start}-{end}.md"
-    output = Path(str(_cfg().processed_data_dir)) / name
+    output = Path(str(_cfg().paths.processed_dir)) / name
     logger.info("make_output_path: %s -> %s", pdf_path, output)
     return str(output)
+
+
+@tool
+def make_pages_dir(pdf_path: str) -> str:
+    """Build the default per-page output directory for a PDF file.
+
+    Parameters
+    ----------
+    pdf_path : str
+        Path to the source PDF file.
+
+    Returns
+    -------
+    str
+        Directory path under the configured ``paths.processed_dir``:
+        ``<stem>_pages``. Used in split-pages mode, where each converted
+        page is written to its own Markdown file.
+    """
+    output = (
+        Path(str(_cfg().paths.processed_dir)) / f"{Path(pdf_path).stem}_pages"
+    )
+    logger.info("make_pages_dir: %s -> %s", pdf_path, output)
+    return str(output)
+
+
+@tool
+def make_page_path(output_dir: str, page: int, page_count: int) -> str:
+    """Build the Markdown file path for a single page in split-pages mode.
+
+    The page number is zero-padded to the width of the document's page
+    count, so the per-page files sort naturally (``page_007.md`` for a
+    150-page document).
+
+    Parameters
+    ----------
+    output_dir : str
+        Directory holding the per-page Markdown files.
+    page : int
+        Absolute 1-based page number.
+    page_count : int
+        Total page count of the source document; sets the padding width.
+
+    Returns
+    -------
+    str
+        ``<output_dir>/page_<NNN>.md``.
+    """
+    path = Path(output_dir) / f"page_{page:0{len(str(page_count))}d}.md"
+    logger.info("make_page_path: page %d -> %s", page, path)
+    return str(path)
 
 
 @tool
@@ -331,5 +395,7 @@ ALL_TOOLS = [
     parse_page_docling,
     vlm_transcribe_page,
     make_output_path,
+    make_pages_dir,
+    make_page_path,
     save_markdown,
 ]
