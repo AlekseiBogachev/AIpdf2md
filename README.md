@@ -54,10 +54,10 @@ flowchart TD
 
 | Module | Responsibility |
 |---|---|
-| `aipdf2md.cli` | Thin click CLI; entry point only, no business logic. |
-| `aipdf2md.pipeline` | LangGraph pipeline: `build_pipeline()` (compiled graph, embeddable as a subgraph), `run()` entry point, LLM quality judge, tqdm progress and status narration. |
-| `aipdf2md.tools` | LangChain `@tool` functions used by the pipeline; importable for multi-agent systems. |
-| `aipdf2md.prompts` | All LLM/VLM/judge prompts (English only). |
+| `aipdf2md.cli` | Thin click group; entry point only, no business logic. Bare `aipdf2md` prints help; every pipeline stage is a subcommand. |
+| `aipdf2md.pdf_parser.pipeline` | LangGraph pipeline: `build_pipeline()` (compiled graph, embeddable as a subgraph), `run()` entry point, LLM quality judge, tqdm progress and status narration. |
+| `aipdf2md.pdf_parser.tools` | LangChain `@tool` functions used by the pipeline; importable for multi-agent systems. |
+| `aipdf2md.pdf_parser.prompts` | LLM/VLM/judge prompts of the PDF → Markdown stage (English only). |
 | `aipdf2md.config` | `config.yaml` and `.env` loading (omegaconf structured config + dotenv). |
 | `aipdf2md.log` | Logging setup and CSV conversion statistics under `logs/`. |
 
@@ -82,8 +82,8 @@ a save-slot name: repeating the same command targets the same slot
   nothing.
 
 ```sh
-uv run aipdf2md            # ... interrupted at file 3 of 19, page 7
-uv run aipdf2md --resume   # continues exactly from file 3, page 7
+uv run aipdf2md convert            # ... interrupted at file 3 of 19, page 7
+uv run aipdf2md convert --resume   # continues exactly from file 3, page 7
 ```
 
 Inspecting stored threads (e.g. for debugging):
@@ -274,23 +274,26 @@ stratec-gesac-razvertki-2025.pdf,google/gemini-3.5-flash-lite,google/gemini-4-hy
 
 ## Usage
 
-Every user scenario (all commands run from the project root):
+Every user scenario (all commands run from the project root). The CLI is a
+group of subcommands, one per pipeline stage; **bare `aipdf2md` no longer
+converts anything** — it prints the help (use `aipdf2md convert` where
+plain `aipdf2md` was used before).
 
 | Scenario | Command |
 |---|---|
-| Batch: every PDF in `paths.raw_dir` | `uv run aipdf2md` |
-| **Resume** batch after a crash | `uv run aipdf2md --resume` |
-| Single file (`-o` required with `-i`) | `uv run aipdf2md -i data/raw/catalog.pdf -o out/catalog.md` |
-| Single file, page range | `uv run aipdf2md -i data/raw/catalog.pdf -o out/pages.md -s 3 -e 5` |
-| Single page (range of one) | `uv run aipdf2md -i data/raw/catalog.pdf -o out/page5.md -s 5 -e 5` |
-| From page 10 to the end | `uv run aipdf2md -i data/raw/catalog.pdf -o out/tail.md -s 10` |
-| First 10 pages | `uv run aipdf2md -i data/raw/catalog.pdf -o out/head.md -e 10` |
-| Resume a single-file run | `uv run aipdf2md -i data/raw/catalog.pdf -o out/catalog.md --resume` |
-| Single file, one Markdown file per page | `uv run aipdf2md -i data/raw/catalog.pdf -o out/catalog_pages --split-pages` |
-| Batch: one Markdown file per page | `uv run aipdf2md --split-pages` |
-| Resume a split run | `uv run aipdf2md -i data/raw/catalog.pdf -o out/catalog_pages --split-pages --resume` |
-| Alternative config file | `uv run aipdf2md -c configs/experiment.yaml` |
-| LangSmith tracing | `LANGSMITH_TRACING=true LANGSMITH_API_KEY=... uv run aipdf2md` |
+| Batch: every PDF in `paths.raw_dir` | `uv run aipdf2md convert` |
+| **Resume** batch after a crash | `uv run aipdf2md convert --resume` |
+| Single file (`-o` required with `-i`) | `uv run aipdf2md convert -i data/raw/catalog.pdf -o out/catalog.md` |
+| Single file, page range | `uv run aipdf2md convert -i data/raw/catalog.pdf -o out/pages.md -s 3 -e 5` |
+| Single page (range of one) | `uv run aipdf2md convert -i data/raw/catalog.pdf -o out/page5.md -s 5 -e 5` |
+| From page 10 to the end | `uv run aipdf2md convert -i data/raw/catalog.pdf -o out/tail.md -s 10` |
+| First 10 pages | `uv run aipdf2md convert -i data/raw/catalog.pdf -o out/head.md -e 10` |
+| Resume a single-file run | `uv run aipdf2md convert -i data/raw/catalog.pdf -o out/catalog.md --resume` |
+| Single file, one Markdown file per page | `uv run aipdf2md convert -i data/raw/catalog.pdf -o out/catalog_pages --split-pages` |
+| Batch: one Markdown file per page | `uv run aipdf2md convert --split-pages` |
+| Resume a split run | `uv run aipdf2md convert -i data/raw/catalog.pdf -o out/catalog_pages --split-pages --resume` |
+| Alternative config file | `uv run aipdf2md convert -c configs/experiment.yaml` |
+| LangSmith tracing | `LANGSMITH_TRACING=true LANGSMITH_API_KEY=... uv run aipdf2md convert` |
 
 Batch mode details: results go to `paths.processed_dir`; two progress bars
 (file queue + pages of the current file); files failing inspection are
@@ -326,7 +329,8 @@ docling+OCR, VLM, or VLM (failed)).
 
 ```
 AIpdf2md/
-├── src/aipdf2md/       # the package: cli, pipeline, tools, prompts, config, log
+├── src/aipdf2md/       # the package: cli (group), config, log
+│   └── pdf_parser/     # the PDF → Markdown stage: pipeline, tools, prompts
 ├── data/
 │   ├── raw/            # source PDFs (gitignored)
 │   ├── interim/        # intermediate files: checkpoints.sqlite (gitignored)

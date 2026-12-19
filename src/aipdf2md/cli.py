@@ -1,15 +1,24 @@
 """Command-line interface for AIpdf2md.
 
 This module is intentionally thin: it only defines the CLI interface and
-delegates all work to :mod:`aipdf2md.pipeline`.
+delegates all work to the stage pipelines
+(:mod:`aipdf2md.pdf_parser.pipeline` and successors). Bare ``aipdf2md``
+prints the help; every stage is an explicit subcommand.
 """
 
 from pathlib import Path
 
 import click
 
+_CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
 
-@click.command(context_settings={"help_option_names": ["-h", "--help"]})
+
+@click.group(context_settings=_CONTEXT_SETTINGS)
+def cli() -> None:
+    """Prepare tooling-catalog data: PDF -> Markdown -> JSON."""
+
+
+@cli.command(context_settings=_CONTEXT_SETTINGS)
 @click.option(
     "--input-file",
     "-i",
@@ -62,7 +71,7 @@ import click
     default=False,
     help="Resume the run from its last checkpoint (same command line).",
 )
-def cli(
+def convert(
     input_file: Path | None,
     output_file: Path | None,
     start: int | None,
@@ -72,7 +81,7 @@ def cli(
     resume: bool,
 ) -> None:
     """Convert PDF documents into Markdown files."""
-    from aipdf2md.pipeline import run
+    from aipdf2md.pdf_parser.pipeline import run
 
     if input_file is None:
         ignored = [

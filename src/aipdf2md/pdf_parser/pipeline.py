@@ -24,8 +24,8 @@ from tqdm import tqdm
 
 from aipdf2md.config import load_config, load_env
 from aipdf2md.log import log_page_stat, setup_logging
-from aipdf2md.prompts import JUDGE_PROMPT
-from aipdf2md.tools import (
+from aipdf2md.pdf_parser.prompts import JUDGE_PROMPT
+from aipdf2md.pdf_parser.tools import (
     inspect_pdf,
     make_output_path,
     make_page_path,
@@ -239,6 +239,35 @@ def _close_bars() -> None:
     _QUEUE_BAR = _PAGE_BAR = None
 
 
+def _truncate_excerpt(text: str, max_chars: int) -> str:
+    """Truncate a page text symmetrically for the judge prompt.
+
+    Texts longer than ``max_chars`` are cut in the middle; the cut is
+    marked explicitly so the judge does not treat it as missing content.
+    ``max_chars <= 0`` disables truncation.
+
+    Parameters
+    ----------
+    text : str
+        The page text to shorten.
+    max_chars : int
+        Maximum excerpt length; 0 or negative disables truncation.
+
+    Returns
+    -------
+    str
+        The (possibly shortened) excerpt.
+    """
+    if 0 < max_chars < len(text):
+        half = max_chars // 2
+        return (
+            text[:half]
+            + "\n<<< MIDDLE OF THE PAGE OMITTED FOR LENGTH >>>\n"
+            + text[-half:]
+        )
+    return text
+
+
 def judge_quality(
     text: str,
     page: int,
@@ -271,15 +300,7 @@ def judge_quality(
         The verdict with a brief justification.
     """
     cfg = config if config is not None else _cfg()
-    max_chars = int(cfg.judge.max_chars)
-    excerpt = text
-    if 0 < max_chars < len(excerpt):
-        half = max_chars // 2
-        excerpt = (
-            excerpt[:half]
-            + "\n<<< MIDDLE OF THE PAGE OMITTED FOR LENGTH >>>\n"
-            + excerpt[-half:]
-        )
+    excerpt = _truncate_excerpt(text, int(cfg.judge.max_chars))
     prompt = f"{JUDGE_PROMPT}\n\nPage number: {page}\n---\n{excerpt}\n---"
     logger.debug("judge prompt for page %d:\n%s", page, prompt)
     judge = ChatOpenAI(
@@ -309,6 +330,79 @@ def judge_quality(
 # --------------------------------------------------------------------------
 # Graph nodes
 # --------------------------------------------------------------------------
+
+
+def _resolve_page_bounds(
+    start: int | None,
+    end: int | None,
+    page_count: int,
+) -> tuple[int, int, str]:
+    """Resolve the effective 1-based page range for a document.
+
+    Parameters
+    ----------
+    start, end : int | None
+        Requested range bounds; None selects the document bound.
+    page_count : int
+        Total pages of the document.
+
+    Returns
+    -------
+    tuple[int, int, str]
+        The effective ``(first, last, reason)``; ``reason`` is an error
+        message when the requested range is invalid, else "".
+    """
+    first = start if start is not None else 1
+    last = end if end is not None else page_count
+    if not (1 <= first <= last <= page_count):
+        return (
+            first,
+            last,
+            f"invalid page range {first}-{last} for a "
+            f"{page_count}-page document",
+        )
+    return first, last, ""
+
+
+def _resolve_output_path(
+    pdf_path: str,
+    output_file: str | None,
+    split_pages: bool,
+    first: int,
+    last: int,
+    page_count: int,
+) -> str:
+    """Build the output path for the current file.
+
+    Parameters
+    ----------
+    pdf_path : str
+        Path of the source PDF (used for default naming).
+    output_file : str | None
+        Explicit output path of single-file mode; wins over defaults.
+    split_pages : bool
+        Per-page output mode; the path is then a pages directory.
+    first, last, page_count : int
+        Effective page range and the document length (whole-document
+        conversions get the plain default name).
+
+    Returns
+    -------
+    str
+        The output file or pages directory path.
+    """
+    if output_file is not None:
+        return output_file
+    if split_pages:
+        return make_pages_dir.invoke({"pdf_path": pdf_path})
+    whole = first == 1 and last == page_count
+    return make_output_path.invoke(
+        {
+            "pdf_path": pdf_path,
+            "start": None if whole else first,
+            "end": None if whole else last,
+        }
+    )
 
 
 def _node_init_queue(state: PipelineState) -> dict:
@@ -369,29 +463,22 @@ def _node_load_file(state: PipelineState) -> dict:
     elif info["page_count"] == 0:
         reason = "the PDF file contains 0 pages"
 
-    first = state["start"] if state["start"] is not None else 1
-    last = state["end"] if state["end"] is not None else info["page_count"]
-    if reason is None and not (1 <= first <= last <= info["page_count"]):
-        reason = (
-            f"invalid page range {first}-{last} for a "
-            f"{info['page_count']}-page document"
-        )
+    first, last, bounds_reason = _resolve_page_bounds(
+        state["start"], state["end"], info["page_count"]
+    )
+    if reason is None and bounds_reason:
+        reason = bounds_reason
 
-    whole = first == 1 and last == info["page_count"]
     out_path = ""
     if reason is None:
-        if state["output_file"] is not None:
-            out_path = str(state["output_file"])
-        elif state["split_pages"]:
-            out_path = make_pages_dir.invoke({"pdf_path": pdf})
-        else:
-            out_path = make_output_path.invoke(
-                {
-                    "pdf_path": pdf,
-                    "start": None if whole else first,
-                    "end": None if whole else last,
-                }
-            )
+        out_path = _resolve_output_path(
+            pdf,
+            state["output_file"],
+            state["split_pages"],
+            first,
+            last,
+            info["page_count"],
+        )
         if state["split_pages"] and Path(out_path).is_file():
             reason = f"output path is an existing file: {out_path}"
     if reason is not None:
@@ -537,6 +624,24 @@ def _node_vlm(state: PipelineState) -> dict:
     return {"text": text, "method": Method.VLM.value}
 
 
+def _page_already_saved(out_path: Path, heading: str) -> bool:
+    """Check whether a page heading is already present in the output.
+
+    Parameters
+    ----------
+    out_path : Path
+        The combined output Markdown file.
+    heading : str
+        The page heading to look for (e.g. ``"## Page 7\\n"``).
+
+    Returns
+    -------
+    bool
+        True when the heading already exists in the file.
+    """
+    return out_path.exists() and heading in out_path.read_text(encoding="utf-8")
+
+
 def _node_save(state: PipelineState) -> dict:
     """Save the current page and record statistics.
 
@@ -580,7 +685,7 @@ def _node_save(state: PipelineState) -> dict:
                 "append": False,
             }
         )
-    elif out_path.exists() and heading in out_path.read_text(encoding="utf-8"):
+    elif _page_already_saved(out_path, heading):
         _narrate(f"Page {page} — already saved, skipping write")
     else:
         save_markdown.invoke(
@@ -641,8 +746,8 @@ def _node_next_file(state: PipelineState) -> dict:
     return update
 
 
-def _node_finalize(state: PipelineState) -> dict:
-    """Assemble the final report.
+def _build_report(state: PipelineState) -> str:
+    """Assemble the final report string.
 
     Parameters
     ----------
@@ -651,13 +756,12 @@ def _node_finalize(state: PipelineState) -> dict:
 
     Returns
     -------
-    dict
-        The ``report`` string.
+    str
+        The report (error line, single-file report, or batch summary).
     """
-    _close_bars()
     if state["error"]:
-        report = f"Error: {state['error']}"
-    elif state["input_file"] is not None:
+        return f"Error: {state['error']}"
+    if state["input_file"] is not None:
         converted = "has been converted to Markdown"
         out_label = "**Output path:**"
         if state["split_pages"]:
@@ -682,9 +786,25 @@ def _node_finalize(state: PipelineState) -> dict:
         if failed:
             failed_pages = ", ".join(str(p) for p in sorted(failed))
             lines += ["", f"**Failed pages:** {failed_pages}"]
-        report = "\n".join(lines)
-    else:
-        report = "\n".join(["Batch conversion finished:", *state["outcomes"]])
+        return "\n".join(lines)
+    return "\n".join(["Batch conversion finished:", *state["outcomes"]])
+
+
+def _node_finalize(state: PipelineState) -> dict:
+    """Assemble the final report.
+
+    Parameters
+    ----------
+    state : PipelineState
+        The final pipeline state.
+
+    Returns
+    -------
+    dict
+        The ``report`` string.
+    """
+    _close_bars()
+    report = _build_report(state)
     logger.info("run finished:\n%s", report)
     return {"report": report}
 

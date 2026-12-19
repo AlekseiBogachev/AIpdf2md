@@ -4,17 +4,19 @@ An LLM-powered conversion workflow that parses PDF documents into Markdown text 
 
 ## Architecture
 
-- `src/aipdf2md/cli.py` — CLI entry point (click). Must stay THIN: interface only,
-  no business logic — implementation always lives in separate modules. This keeps
-  the workflow usable both as a standalone utility and as importable modules inside
-  larger multi-agent systems.
-- `src/aipdf2md/tools.py` — pipeline tools (LangChain `@tool` functions).
-- `src/aipdf2md/prompts.py` — all LLM/VLM prompts. Prompts are written in English only.
-- `src/aipdf2md/pipeline.py` — conversion workflow orchestration: a LangGraph
-  `StateGraph` (file queue, quality triage, LLM judge) checkpointed with
-  `SqliteSaver` (DB path from `paths.checkpoint` in `config.yaml`, default
-  `data/interim/checkpoints.sqlite`), resumable via `--resume`;
-  tqdm progress and status narration.
+- `src/aipdf2md/cli.py` — CLI entry point (click group). Must stay THIN:
+  interface only, no business logic — implementation always lives in separate
+  modules. This keeps the workflow usable both as a standalone utility and as
+  importable modules inside larger multi-agent systems. Bare `aipdf2md`
+  prints help; every pipeline stage is an explicit subcommand (`convert`, …).
+- `src/aipdf2md/pdf_parser/` — the PDF → Markdown stage package:
+  - `pipeline.py` — conversion workflow orchestration: a LangGraph
+    `StateGraph` (file queue, quality triage, LLM judge) checkpointed with
+    `SqliteSaver` (DB path from `paths.checkpoint` in `config.yaml`, default
+    `data/interim/checkpoints.sqlite`), resumable via `--resume`;
+    tqdm progress and status narration.
+  - `tools.py` — pipeline tools (LangChain `@tool` functions).
+  - `prompts.py` — the stage's LLM/VLM prompts (English only).
 - `src/aipdf2md/config.py` — `config.yaml` loading (omegaconf, dataclass schema validation).
 - `src/aipdf2md/log.py` — logging setup (module `logging`, files under `logs/`)
   and per-page CSV statistics (`logs/conversion_stats.csv`).
@@ -25,12 +27,17 @@ An LLM-powered conversion workflow that parses PDF documents into Markdown text 
 ## Conventions
 
 - The user may write in any language, but agents must ALWAYS think/reason in English.
+- Every data manipulation is a separate named function (within reason);
+  graph nodes stay thin and may call several such functions in a row.
 - Docstrings use NumPy style (also enforced by ruff `D` rules).
 - Docstrings and all Markdown documentation are always written in English.
 - After ANY change to code or configuration files, ALWAYS update the
   corresponding docstrings and the corresponding entries in README.md in the
   same change — documentation must never drift from the actual state of the
   project.
+- Commits are authored as `git config --local user` when set, otherwise
+  `git config --global user`. If neither is set, report it and ask the user
+  what to do — never choose the commit author yourself.
 - This is a standalone project. Documentation, docstrings and comments must
   NOT reference other projects. Allowed references: libraries and their
   documentation, and publications (web, arXiv).

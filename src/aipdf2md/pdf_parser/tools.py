@@ -16,7 +16,7 @@ from omegaconf import DictConfig
 from tqdm import tqdm
 
 from aipdf2md.config import load_config
-from aipdf2md.prompts import VLM_PROMPT
+from aipdf2md.pdf_parser.prompts import VLM_PROMPT
 
 logger = logging.getLogger(__name__)
 
