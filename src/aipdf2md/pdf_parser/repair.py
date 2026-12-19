@@ -509,6 +509,11 @@ def _node_confirm(state: RepairState) -> dict:
     cfg = _cfg()
     candidate = state["candidates"][state["page_idx"]]
     old_text = Path(candidate["page_file"]).read_text(encoding="utf-8")
+    if "collapsed_table" in candidate["triggers"]:
+        # A collapsed table is a structural certainty (a single
+        # digit-dense giant cell): an LLM verdict on a truncated
+        # excerpt only adds false alarms here, so skip the confirm.
+        return {"confirmed": True, "old_text": old_text}
     if not cfg.repair.confirm_with_llm:
         return {"confirmed": True, "old_text": old_text}
     verdict = confirm_broken(old_text, candidate["triggers"], cfg)

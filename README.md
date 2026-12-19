@@ -219,7 +219,10 @@ duplicated multi-level headers the least-empty matching column wins.
 
 **Confirm.** Heuristics deliberately over-report, so each candidate is
 verified by the judge LLM (`{broken, reason}`) before any VLM call is
-spent; disable with `repair.confirm_with_llm: false`.
+spent — except `collapsed_table`, which is a structural certainty (a
+single digit-dense giant cell) and skips confirmation (an LLM verdict
+on a truncated excerpt only adds false alarms there). Disable the
+confirm step entirely with `repair.confirm_with_llm: false`.
 
 **Accept.** A confirmed page is re-transcribed with the strengthened
 VLM prompt, and a strict judge compares old vs new: the page file is
