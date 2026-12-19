@@ -611,7 +611,10 @@ def records_from_extraction(
                 unit=normalize_unit(p.unit),
                 raw=p.raw,
             )
+            # Empty cells are meaningless parameters; filter them in
+            # code rather than trust the model to skip them.
             for p in item.parameters
+            if p.raw.strip()
         ]
         fields = {f: getattr(extraction, f) for f in _BACKFILL_FIELDS}
         filled = []
