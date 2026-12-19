@@ -23,10 +23,16 @@ An LLM-powered conversion workflow that parses PDF documents into Markdown text 
   - `tools.py` — pipeline tools (LangChain `@tool` functions).
   - `prompts.py` — the stage's LLM/VLM prompts (English only).
 - `src/aipdf2md/json_extractor/` — the Markdown → JSON extraction stage package:
+  - `pipeline.py` — extraction workflow (`aipdf2md extract`): LangGraph
+    `StateGraph` (per-table-chunk LLM extraction, card backfill, page
+    merges, idempotent JSONL block writes) checkpointed with `SqliteSaver`
+    into `paths.extraction_checkpoint`, resumable via `--resume`.
   - `cards.py` — catalog cards (`aipdf2md cards`): per-catalog structured
     context (manufacturer, series map, units legend), written to
     `<paths.extraction_dir>/<catalog>.card.json`.
-  - `schema.py` — pydantic schemas (`CatalogCard`, …).
+  - `schema.py` — pydantic schemas (`CatalogCard`, `TableExtraction`,
+    `ToolRecord`).
+  - `normalize.py` — deterministic raw-cell → typed-value normalization.
   - `prompts.py` — the stage's LLM prompts (English only).
 - `src/aipdf2md/config.py` — `config.yaml` loading (omegaconf, dataclass schema validation).
 - `src/aipdf2md/log.py` — logging setup (module `logging`, files under `logs/`)

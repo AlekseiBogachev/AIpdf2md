@@ -61,7 +61,9 @@ flowchart TD
 | `aipdf2md.pdf_parser.tools` | LangChain `@tool` functions used by the pipeline; importable for multi-agent systems. |
 | `aipdf2md.pdf_parser.prompts` | LLM/VLM/judge prompts of the PDF → Markdown stage (English only). |
 | `aipdf2md.json_extractor.cards` | Catalog cards: per-catalog structured context (`aipdf2md cards`), reviewable before extraction. |
-| `aipdf2md.json_extractor.schema` | Pydantic schemas of the extraction stage (`CatalogCard`, …). |
+| `aipdf2md.json_extractor.pipeline` | LangGraph extraction pipeline (`aipdf2md extract`): per-table-chunk LLM extraction, card backfill, page merges, idempotent JSONL block writes, checkpointed resume. |
+| `aipdf2md.json_extractor.schema` | Pydantic schemas of the extraction stage (`CatalogCard`, `TableExtraction`, `ToolRecord`). |
+| `aipdf2md.json_extractor.normalize` | Deterministic raw-cell → typed-value normalization (decimal commas, ranges, verbatim strings). |
 | `aipdf2md.json_extractor.prompts` | LLM prompts of the extraction stage (English only). |
 | `aipdf2md.config` | `config.yaml` and `.env` loading (omegaconf structured config + dotenv). |
 | `aipdf2md.log` | Logging setup and CSV conversion statistics under `logs/`. |
@@ -242,6 +244,90 @@ missing cards with the same builder.
 uv run aipdf2md cards                    # build every missing card
 uv run aipdf2md cards --catalog stratec-tactic-metchiki-2026
 uv run aipdf2md cards --force            # rebuild all cards from scratch
+```
+
+## JSON extraction
+
+The extraction stage turns the converted catalogs into structured
+records — one record per tooling position (per table row with an order
+code), written as JSONL to `<paths.extraction_dir>/<catalog>.jsonl`.
+Deterministic code parses the Markdown pipe tables and the page
+context; the LLM (`extract.model`) only adds semantics — one
+structured-output call per table (chunked into row ranges of
+`extract.max_rows_per_call` with the header repeated):
+
+```mermaid
+flowchart TD
+    START --> CARD[load_card: card file or lazy build]
+    CARD --> SCAN[scan: mdtables parses page into table chunks]
+    SCAN --> EXTRACT[extract: LLM per table chunk]
+    EXTRACT -->|call failure| FAIL[(failures.jsonl)]
+    EXTRACT --> ASSEMBLE[assemble: type values, card backfill, ids]
+    ASSEMBLE -->|more chunks| EXTRACT
+    ASSEMBLE --> WRITE[write_page: idempotent JSONL block + audit]
+    WRITE -->|more pages| SCAN
+    WRITE --> NEXTC[next_catalog] -->|more catalogs| CARD
+    NEXTC --> FIN[finalize: report] --> END
+```
+
+Each record (`ToolRecord`) carries the order code, provenance
+(catalog, page, page file, table index), manufacturer, record kind
+(`tool` / `spare_part` / `cutting_conditions`), the series facts
+(backfilled from the catalog card — see `filled_from_card`), typed
+parameters and extraction warnings:
+
+```json
+{
+  "id": "9187a04cf23211ac",
+  "article": "PM81-31-04070",
+  "catalog": "stratec-tactic-metchiki-2026_pages",
+  "page": 47,
+  "source_page_file": "page_47.md",
+  "table_index": 0,
+  "manufacturer": "TACTIC",
+  "record_kind": "tool",
+  "tool_type": "метчик машинный",
+  "operation": "нарезание резьбы в глухих отверстиях",
+  "series": "PM81",
+  "standard": "DIN 371",
+  "tool_material": "HSSE-Co",
+  "workpiece_materials": ["P1-P2", "P3-P4", "M1-M3"],
+  "parameters": [
+    {"name": "Размер", "value": "M4", "unit": null, "raw": "M4"},
+    {"name": "Шаг", "value": 0.7, "unit": "mm", "raw": "0.70"},
+    {"name": "L", "value": 63, "unit": "mm", "raw": "63"}
+  ],
+  "compatible_tools": null,
+  "cutting_conditions": null,
+  "filled_from_card": ["tool_type", "operation", "standard", "tool_material"],
+  "warnings": []
+}
+```
+
+Number values are typed **by code, never by the model** (the LLM copies
+cells verbatim into `raw`): a comma is always a decimal separator in
+these catalogs (`2,000` → `2.0`), thousands are spaced (`4 000` →
+`4000`), numeric ranges become `[lo, hi]` (`10–20` → `[10, 20]`),
+anything else stays a verbatim string (`M2-M10`, `12/3`, `●`); units
+come from the headers (`Размеры (мм) - A` → name `A`, unit `mm`).
+Material-groups tables merge into the page's `workpiece_materials`;
+cutting-conditions tables yield their own typed records and a short
+summary string on matching tool records.
+
+Failure policy mirrors the conversion: a failed LLM call never kills
+the run — the chunk lands in `<catalog>.failures.jsonl` and is
+reprocessed with `--retry-failed`. Every page is also audited in
+`<catalog>.pages.jsonl` (table kinds, record counts) for the coverage
+cross-check of `aipdf2md validate`. The graph is checkpointed into
+`paths.extraction_checkpoint` (thread ids carry the `extract-` prefix);
+`--resume` repeats the same command. Start with a pilot:
+
+```sh
+uv run aipdf2md extract --catalog stratec-gesac-razvertki-2025 --limit 5
+uv run aipdf2md extract --catalog stratec-tactic-metchiki-2026
+uv run aipdf2md extract                      # all catalogs
+uv run aipdf2md extract --retry-failed       # reprocess failed chunks
+uv run aipdf2md extract --resume             # continue an interrupted run
 ```
 
 ## Installation

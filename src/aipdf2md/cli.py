@@ -191,3 +191,61 @@ def cards(catalog: str | None, force: bool, config_path: Path | None) -> None:
     except FileNotFoundError as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(report)
+
+
+@cli.command(context_settings=_CONTEXT_SETTINGS)
+@click.option(
+    "--catalog",
+    "catalog",
+    default=None,
+    help="Restrict the run to one catalog name (with or without the "
+    "'_pages' suffix). Default: every catalog under paths.processed_dir.",
+)
+@click.option(
+    "--limit",
+    "limit",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Process at most this many table-bearing pages per catalog "
+    "(pilot runs).",
+)
+@click.option(
+    "--retry-failed",
+    is_flag=True,
+    default=False,
+    help="Reprocess only the pages listed in the catalogs' failures files.",
+)
+@click.option(
+    "--config-path",
+    "-c",
+    type=click.Path(exists=False, path_type=Path),
+    default=None,
+    help="Path to config.yaml. Defaults to ./config.yaml.",
+)
+@click.option(
+    "--resume",
+    is_flag=True,
+    default=False,
+    help="Resume the run from its last checkpoint (same command line).",
+)
+def extract(
+    catalog: str | None,
+    limit: int | None,
+    retry_failed: bool,
+    config_path: Path | None,
+    resume: bool,
+) -> None:
+    """Extract tooling records from the converted catalogs into JSONL."""
+    from aipdf2md.json_extractor.pipeline import run
+
+    try:
+        report = run(
+            catalog=catalog,
+            limit=limit,
+            retry_failed=retry_failed,
+            config_path=config_path,
+            resume=resume,
+        )
+    except FileNotFoundError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(report)
