@@ -489,7 +489,8 @@ repair:                  # the broken-page repair pass (see "Repairing
 extract:                 # the JSON extraction stage (see "Catalog cards")
   model: google/gemini-3.5-flash
   temperature: 0.0
-  max_tokens: 16384      # cap on a single card/table response
+  max_tokens: 32768      # cap on a single card/table response; reasoning
+                         # models may burn 16K on thinking before emitting
   timeout: 120           # per-request timeout, seconds
   max_retries: 0         # client-side retries (0 = fail fast; failed
                          # tables are reprocessed with --retry-failed)
