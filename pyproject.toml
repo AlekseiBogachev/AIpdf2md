@@ -1,7 +1,7 @@
 [project]
 name = "AIpdf2md"
 version = "1.0.0"
-description = "An LLM-powered PDF-to-Markdown conversion workflow for subsequent use in RAG systems."
+description = "An LLM-powered data-preparation workflow for tooling catalogs: PDF to Markdown, repair of broken pages, and JSON extraction for a database."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

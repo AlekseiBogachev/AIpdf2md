@@ -1,6 +1,10 @@
 # AGENTS.md
 
-An LLM-powered conversion workflow that parses PDF documents into Markdown text files, later used to build a RAG system. There are no tests and no CI yet.
+An LLM-powered data-preparation workflow for technical tooling catalogs:
+PDF → Markdown conversion, repair of pages with broken tables, and
+extraction of structured tooling records (JSONL) destined for a database.
+The Markdown is later used to build a RAG system; the database and the RAG
+will feed a technologist's assistant agent. There are no tests and no CI yet.
 
 ## Architecture
 

@@ -1,22 +1,55 @@
 # AIpdf2md
 
-An LLM-powered conversion workflow that turns PDF documents into clean
-Markdown files for subsequent use in RAG systems. It is designed for
-technical documents with complex layouts (tables, images) and possibly
-corrupted text layers, such as the STRATEC tooling catalogs.
+An LLM-powered data-preparation workflow for technical tooling catalogs:
+it converts PDF documents into clean Markdown files, repairs pages whose
+tables broke during conversion, and extracts structured tooling records
+(JSONL) destined for a relational or NoSQL database. The Markdown feeds a
+RAG system; the database and the RAG together serve as data sources for a
+technologist's assistant agent. It is designed for documents with complex
+layouts (tables, images) and possibly corrupted text layers, such as the
+STRATEC tooling catalogs (GESAC, TACTIC).
 
-The workflow processes each page through a quality triage chain and keeps
-the first acceptable result:
+## The data preparation pipeline
+
+```mermaid
+flowchart LR
+    PDF[PDF catalogs] --> CONVERT[convert: PDF to Markdown]
+    CONVERT --> REPAIR[repair: fix broken pages]
+    REPAIR --> CARDS[cards: catalog cards]
+    CARDS --> EXTRACT[extract: Markdown to JSONL]
+    EXTRACT --> VALIDATE[validate: gate]
+    VALIDATE --> DB[(relational / NoSQL DB)]
+    CONVERT -. future .-> ENRICH[enrich: link tables to records]
+    ENRICH -.-> RAG[(RAG)]
+    DB -.-> AGENT[technologist's assistant agent]
+    RAG -.-> AGENT
+```
+
+- **`convert`** — each page goes through a quality triage chain (docling,
+  docling+OCR, VLM transcription) with an LLM quality judge. See
+  [PDF to Markdown conversion](#pdf-to-markdown-conversion).
+- **`repair`** — deterministic heuristics find pages with broken tables;
+  they are re-transcribed from the source PDFs and replaced only when
+  structurally better. See [Repairing broken
+  pages](#repairing-broken-pages).
+- **`cards`** — per-catalog context cards (manufacturer, series map,
+  units legend), reviewable before extraction. See [Catalog
+  cards](#catalog-cards).
+- **`extract`** — one structured record per tooling position, streamed
+  into per-catalog JSONL. See [JSON extraction](#json-extraction).
+- **`validate`** — schema, cross-record and coverage checks with an
+  exit-code gate for DB loads. See [Validating
+  JSONL](#validating-jsonl).
+
+## PDF to Markdown conversion
+
+The conversion processes each page through a quality triage chain and
+keeps the first acceptable result:
 
 1. **docling** (no OCR) — fast text-layer extraction.
 2. **docling + OCR** — for pages with a missing or broken text layer.
 3. **VLM via an OpenAI-compatible provider** — the page is rasterized and
    transcribed by a vision-language model as a last resort.
-
-## Architecture
-
-The package is importable: the CLI is a thin wrapper, so every module can be
-reused as a building block of a larger multi-agent system.
 
 All conversions — a single page, a page range, a whole document, or a
 batch of documents — run through one **LangGraph `StateGraph` pipeline**:
@@ -51,6 +84,11 @@ flowchart TD
     NEXTF -->|queue done| FIN
     FIN --> END
 ```
+
+## Architecture
+
+The package is importable: the CLI is a thin wrapper, so every module can be
+reused as a building block of a larger multi-agent system.
 
 | Module | Responsibility |
 |---|---|
