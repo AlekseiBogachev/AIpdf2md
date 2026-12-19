@@ -22,6 +22,12 @@ An LLM-powered conversion workflow that parses PDF documents into Markdown text 
     heuristics (used by `repair.py` and by the JSON extraction stage).
   - `tools.py` — pipeline tools (LangChain `@tool` functions).
   - `prompts.py` — the stage's LLM/VLM prompts (English only).
+- `src/aipdf2md/json_extractor/` — the Markdown → JSON extraction stage package:
+  - `cards.py` — catalog cards (`aipdf2md cards`): per-catalog structured
+    context (manufacturer, series map, units legend), written to
+    `<paths.extraction_dir>/<catalog>.card.json`.
+  - `schema.py` — pydantic schemas (`CatalogCard`, …).
+  - `prompts.py` — the stage's LLM prompts (English only).
 - `src/aipdf2md/config.py` — `config.yaml` loading (omegaconf, dataclass schema validation).
 - `src/aipdf2md/log.py` — logging setup (module `logging`, files under `logs/`)
   and per-page CSV statistics (`logs/conversion_stats.csv`).

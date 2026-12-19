@@ -159,3 +159,35 @@ def repair(
     except FileNotFoundError as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(report)
+
+
+@cli.command(context_settings=_CONTEXT_SETTINGS)
+@click.option(
+    "--catalog",
+    "catalog",
+    default=None,
+    help="Restrict the run to one catalog name (with or without the "
+    "'_pages' suffix). Default: every catalog under paths.processed_dir.",
+)
+@click.option(
+    "--force",
+    is_flag=True,
+    default=False,
+    help="Rebuild cards that already exist.",
+)
+@click.option(
+    "--config-path",
+    "-c",
+    type=click.Path(exists=False, path_type=Path),
+    default=None,
+    help="Path to config.yaml. Defaults to ./config.yaml.",
+)
+def cards(catalog: str | None, force: bool, config_path: Path | None) -> None:
+    """Build catalog cards (manufacturer, series map, units legend)."""
+    from aipdf2md.json_extractor.cards import run
+
+    try:
+        report = run(catalog=catalog, force=force, config_path=config_path)
+    except FileNotFoundError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(report)

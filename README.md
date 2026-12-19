@@ -60,6 +60,9 @@ flowchart TD
 | `aipdf2md.pdf_parser.mdtables` | Markdown pipe-table parsing and structural quality heuristics. |
 | `aipdf2md.pdf_parser.tools` | LangChain `@tool` functions used by the pipeline; importable for multi-agent systems. |
 | `aipdf2md.pdf_parser.prompts` | LLM/VLM/judge prompts of the PDF → Markdown stage (English only). |
+| `aipdf2md.json_extractor.cards` | Catalog cards: per-catalog structured context (`aipdf2md cards`), reviewable before extraction. |
+| `aipdf2md.json_extractor.schema` | Pydantic schemas of the extraction stage (`CatalogCard`, …). |
+| `aipdf2md.json_extractor.prompts` | LLM prompts of the extraction stage (English only). |
 | `aipdf2md.config` | `config.yaml` and `.env` loading (omegaconf structured config + dotenv). |
 | `aipdf2md.log` | Logging setup and CSV conversion statistics under `logs/`. |
 
@@ -195,6 +198,52 @@ uv run aipdf2md repair --catalog tactic-sverla-monolitnye-2026
 uv run aipdf2md repair --resume             # continue an interrupted run
 ```
 
+## Catalog cards
+
+Extraction needs facts a product page never repeats: the manufacturer,
+the marketing series map (series code → tool type, operation, standard,
+material, page range), the parameter-units legend, the
+workpiece-material conventions. These are summarized once per catalog
+into a **catalog card** (`<paths.extraction_dir>/<catalog>.card.json`),
+built from the title, table-of-contents and legend pages with a single
+structured-output LLM call (`extract.model`). Cards are a cheap,
+human-reviewable quality gate before the expensive extraction run —
+open one and fix it by hand if the manufacturer or a series is wrong.
+
+```json
+{
+  "catalog": "stratec-tactic-metchiki-2026_pages",
+  "manufacturer": "TACTIC",
+  "year": "2026",
+  "domain": "инструмент для нарезания резьбы",
+  "series_map": {
+    "PM81": {
+      "designation": "Метчики для глухих отверстий M2-M10 DIN371 HSSE-Co/ HSSE-PM С покрытием",
+      "tool_type": "метчик машинный",
+      "operation": "нарезание резьбы в глухих отверстиях",
+      "standard": "DIN 371",
+      "tool_material": "HSSE-Co/HSSE-PM, с покрытием",
+      "pages": "47-48"
+    }
+  },
+  "units_glossary": {"DC": "диаметр резания, мм", "OAL": "общая длина, мм"},
+  "material_groups": "P1-P4 — стали <35 HRC; M1-M3 — нержавеющие стали; N — цветные металлы",
+  "notes": null,
+  "source_pages": [1, 2, 5, 6]
+}
+```
+
+The card pages are picked deterministically (first pages + pages with
+table-of-contents/legend markers, capped at 12). Existing cards are
+kept unless `--force` is given; the extraction pipeline lazily rebuilds
+missing cards with the same builder.
+
+```sh
+uv run aipdf2md cards                    # build every missing card
+uv run aipdf2md cards --catalog stratec-tactic-metchiki-2026
+uv run aipdf2md cards --force            # rebuild all cards from scratch
+```
+
 ## Installation
 
 Requires Python 3.12 and [uv](https://docs.astral.sh/uv/):
@@ -283,6 +332,18 @@ repair:                  # the broken-page repair pass (see "Repairing
                          # broken pages")
   confirm_with_llm: true # LLM-confirms heuristic candidates before
                          # spending VLM calls on them
+
+extract:                 # the JSON extraction stage (see "Catalog cards")
+  model: google/gemini-3.5-flash
+  temperature: 0.0
+  max_tokens: 16384      # cap on a single card/table response
+  timeout: 120           # per-request timeout, seconds
+  max_retries: 0         # client-side retries (0 = fail fast; failed
+                         # tables are reprocessed with --retry-failed)
+  max_rows_per_call: 60  # long tables are extracted in row ranges of
+                         # this size, header repeated
+  max_context_chars: 12000
+                         # truncation limit for page/catalog context
 
 logging:
   level: INFO            # log level for the log file

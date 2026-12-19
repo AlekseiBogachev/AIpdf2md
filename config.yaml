@@ -9,6 +9,9 @@ paths:
   checkpoint: data/interim/checkpoints.sqlite  # LangGraph run checkpoints
   repair_backup_dir: data/interim/repair_backup
                                                # originals of repaired pages
+  extraction_dir: ./data/processed/extraction  # cards + extracted JSONL
+  extraction_checkpoint: data/interim/extraction.sqlite
+                                               # extract run checkpoints
 
 judge:                     # quality-judge LLM (conversion and repair verdicts)
   model: google/gemini-3.5-flash-lite
@@ -36,6 +39,17 @@ ocr:
 repair:                    # broken-page repair pass (aipdf2md repair)
   confirm_with_llm: true   # LLM-confirms heuristic candidates before
                            # spending VLM calls on them
+
+extract:                   # JSON extraction stage (aipdf2md cards/extract)
+  model: google/gemini-3.5-flash
+  temperature: 0.0
+  max_tokens: 16384        # cap on a single card/table response
+  timeout: 120             # per-request timeout, seconds
+  max_retries: 0           # client-side retries (0 = fail fast; failed
+                           # tables are reprocessed with --retry-failed)
+  max_rows_per_call: 60    # long tables are extracted in row ranges of
+                           # this size, header repeated
+  max_context_chars: 12000 # truncation limit for page/catalog context
 
 logging:
   level: INFO              # log level for the log file

@@ -25,6 +25,8 @@ class PathsConfig:
     processed_dir: str = "./data/processed"
     checkpoint: str = "data/interim/checkpoints.sqlite"
     repair_backup_dir: str = "data/interim/repair_backup"
+    extraction_dir: str = "./data/processed/extraction"
+    extraction_checkpoint: str = "data/interim/extraction.sqlite"
 
 
 @dataclass
@@ -65,6 +67,19 @@ class RepairConfig:
 
 
 @dataclass
+class ExtractConfig:
+    """JSON extraction stage settings."""
+
+    model: str = MISSING
+    temperature: float = 0.0
+    max_tokens: int = 16384
+    timeout: float = 120.0
+    max_retries: int = 0
+    max_rows_per_call: int = 60
+    max_context_chars: int = 12000
+
+
+@dataclass
 class LoggingConfig:
     """Log file settings."""
 
@@ -84,6 +99,7 @@ class Config:
     vlm: VlmConfig = field(default_factory=VlmConfig)
     ocr: OcrConfig = field(default_factory=OcrConfig)
     repair: RepairConfig = field(default_factory=RepairConfig)
+    extract: ExtractConfig = field(default_factory=ExtractConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
 
 
@@ -140,7 +156,8 @@ def load_config(config_path: str | Path | None = None) -> DictConfig:
     FileNotFoundError
         If the configuration file does not exist at the given path.
     ValueError
-        If a mandatory key (``judge.model``, ``vlm.model``) is missing.
+        If a mandatory key (``judge.model``, ``vlm.model``,
+        ``extract.model``) is missing.
     omegaconf.errors.ConfigKeyError
         If the YAML contains a key that is not in the schema.
     """
@@ -156,6 +173,7 @@ def load_config(config_path: str | Path | None = None) -> DictConfig:
         for dotted, section in (
             ("judge.model", cfg.judge),
             ("vlm.model", cfg.vlm),
+            ("extract.model", cfg.extract),
         )
         if OmegaConf.is_missing(section, "model")
     ]
