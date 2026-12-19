@@ -239,8 +239,8 @@ def _close_bars() -> None:
     _QUEUE_BAR = _PAGE_BAR = None
 
 
-def _truncate_excerpt(text: str, max_chars: int) -> str:
-    """Truncate a page text symmetrically for the judge prompt.
+def truncate_excerpt(text: str, max_chars: int) -> str:
+    """Truncate a page text symmetrically for an LLM prompt.
 
     Texts longer than ``max_chars`` are cut in the middle; the cut is
     marked explicitly so the judge does not treat it as missing content.
@@ -300,7 +300,7 @@ def judge_quality(
         The verdict with a brief justification.
     """
     cfg = config if config is not None else _cfg()
-    excerpt = _truncate_excerpt(text, int(cfg.judge.max_chars))
+    excerpt = truncate_excerpt(text, int(cfg.judge.max_chars))
     prompt = f"{JUDGE_PROMPT}\n\nPage number: {page}\n---\n{excerpt}\n---"
     logger.debug("judge prompt for page %d:\n%s", page, prompt)
     judge = ChatOpenAI(

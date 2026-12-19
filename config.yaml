@@ -7,8 +7,10 @@ paths:
   raw_dir: ./data/raw                          # input PDFs for batch mode
   processed_dir: ./data/processed              # final Markdown output
   checkpoint: data/interim/checkpoints.sqlite  # LangGraph run checkpoints
+  repair_backup_dir: data/interim/repair_backup
+                                               # originals of repaired pages
 
-judge:                     # quality-judge LLM (the only LLM in the pipeline)
+judge:                     # quality-judge LLM (conversion and repair verdicts)
   model: google/gemini-3.5-flash-lite
   temperature: 0.0
   max_chars: 10000         # truncation limit for texts sent to the judge;
@@ -30,6 +32,10 @@ vlm:                       # vision model, last-resort page transcription
 
 ocr:
   dpi: 300                 # rasterization resolution used by docling OCR
+
+repair:                    # broken-page repair pass (aipdf2md repair)
+  confirm_with_llm: true   # LLM-confirms heuristic candidates before
+                           # spending VLM calls on them
 
 logging:
   level: INFO              # log level for the log file

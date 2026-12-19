@@ -56,6 +56,8 @@ flowchart TD
 |---|---|
 | `aipdf2md.cli` | Thin click group; entry point only, no business logic. Bare `aipdf2md` prints help; every pipeline stage is a subcommand. |
 | `aipdf2md.pdf_parser.pipeline` | LangGraph pipeline: `build_pipeline()` (compiled graph, embeddable as a subgraph), `run()` entry point, LLM quality judge, tqdm progress and status narration. |
+| `aipdf2md.pdf_parser.repair` | Broken-page repair pass: heuristic detection, LLM confirm, VLM re-transcription, strict old-vs-new accept (see "Repairing broken pages"). |
+| `aipdf2md.pdf_parser.mdtables` | Markdown pipe-table parsing and structural quality heuristics. |
 | `aipdf2md.pdf_parser.tools` | LangChain `@tool` functions used by the pipeline; importable for multi-agent systems. |
 | `aipdf2md.pdf_parser.prompts` | LLM/VLM/judge prompts of the PDF → Markdown stage (English only). |
 | `aipdf2md.config` | `config.yaml` and `.env` loading (omegaconf structured config + dotenv). |
@@ -130,6 +132,69 @@ resets all runs.
 | `make_page_path` | Builds the zero-padded `page_<NNN>.md` file path for one page in `--split-pages` mode. |
 | `save_markdown` | Writes or appends Markdown to a file. |
 
+## Repairing broken pages
+
+Some converted pages come out with broken tables even after the triage
+chain: a table collapsed into one cell or one line, order codes
+systematically truncated (`TF30314S-` in every row) or missing, or a
+product-table page whose table vanished entirely. The `repair`
+subcommand finds such pages and re-transcribes them from the source
+PDFs with the VLM:
+
+```mermaid
+flowchart TD
+    START --> INIT[init_queue: catalogs of pages dirs]
+    INIT --> DETECT[detect: mdtables heuristics]
+    DETECT -->|candidate| CONFIRM[confirm: LLM verdict]
+    DETECT -->|none / --detect-only| NEXTC[next_catalog]
+    CONFIRM -->|broken| REPAIR[repair: VLM re-transcribe]
+    CONFIRM -->|false alarm| NEXTC
+    REPAIR --> ACCEPT{accept: old vs new}
+    ACCEPT --> REPLACE[replace: backup + overwrite in place]
+    REPLACE --> NEXTC
+    NEXTC -->|more pages| CONFIRM
+    NEXTC -->|more catalogs| DETECT
+    NEXTC --> FIN[finalize: report] --> END
+```
+
+**Detection is deterministic** (no LLM): every `page_*.md` is parsed
+and scored by structural heuristics:
+
+| Heuristic | Signature |
+|---|---|
+| `collapsed_table` | A single-column table with a huge digit-dense cell — the whole table glued into one cell. |
+| `code_dash_rate` | ≥ 50% of the order-code column's values end with a dangling dash (systematic truncation). |
+| `code_empty` | Empty cells in the order-code column (identifiers lost in some rows). |
+| `shape_outlier` | Rows dramatically shorter than the column's modal code shape (≥ 80% share), e.g. `PM81-31-` among `PM81-31-02040`. |
+| `row_width_mismatch` | Rows whose cell count differs from the header. |
+| `vanished_table` | No pipe table on a digit-dense page with catalog vocabulary (order-code headers, standards, parameter codes) — the table disappeared during conversion. |
+
+The order-code column is found by header keywords (`артикул`, `код для
+заказа`, `код заказа`, `обозначение`, and English counterparts); with
+duplicated multi-level headers the least-empty matching column wins.
+
+**Confirm.** Heuristics deliberately over-report, so each candidate is
+verified by the judge LLM (`{broken, reason}`) before any VLM call is
+spent; disable with `repair.confirm_with_llm: false`.
+
+**Accept.** A confirmed page is re-transcribed with the strengthened
+VLM prompt, and a strict judge compares old vs new: the page file is
+overwritten **only when the new version is structurally better**
+(proper Markdown tables, complete order codes, no lost content).
+Overwritten originals are backed up to
+`<paths.repair_backup_dir>/<timestamp>/<catalog>/page_NNN.md`.
+
+The pass is checkpointed into `paths.checkpoint` (thread ids carry the
+`repair-` prefix) and resumes with `--resume`, like the conversion.
+Start with a dry run — the candidate list costs no LLM calls:
+
+```sh
+uv run aipdf2md repair --detect-only        # list suspects, touch nothing
+uv run aipdf2md repair                      # confirm + repair everything
+uv run aipdf2md repair --catalog tactic-sverla-monolitnye-2026
+uv run aipdf2md repair --resume             # continue an interrupted run
+```
+
 ## Installation
 
 Requires Python 3.12 and [uv](https://docs.astral.sh/uv/):
@@ -184,8 +249,12 @@ paths:
   checkpoint: data/interim/checkpoints.sqlite
                                 # SQLite DB with LangGraph run checkpoints
                                 # (see "Checkpoints & resume")
+  repair_backup_dir: data/interim/repair_backup
+                                # originals of pages overwritten by repair
+                                # (see "Repairing broken pages")
 
-judge:                   # quality-judge LLM (the only LLM in the pipeline)
+judge:                   # quality-judge LLM (conversion triage verdicts
+                         # and the repair pass's confirm/accept verdicts)
   model: google/gemini-3.5-flash-lite
   temperature: 0.0
   max_chars: 10000       # truncation limit for texts sent to the judge;
@@ -209,6 +278,11 @@ vlm:                     # the vision model used for the last-resort fallback
 
 ocr:
   dpi: 300               # rasterization resolution used by docling OCR
+
+repair:                  # the broken-page repair pass (see "Repairing
+                         # broken pages")
+  confirm_with_llm: true # LLM-confirms heuristic candidates before
+                         # spending VLM calls on them
 
 logging:
   level: INFO            # log level for the log file
@@ -333,7 +407,8 @@ AIpdf2md/
 │   └── pdf_parser/     # the PDF → Markdown stage: pipeline, tools, prompts
 ├── data/
 │   ├── raw/            # source PDFs (gitignored)
-│   ├── interim/        # intermediate files: checkpoints.sqlite (gitignored)
+│   ├── interim/        # intermediate files: checkpoints.sqlite,
+│   │                   # repair backups (gitignored)
 │   └── processed/      # final Markdown output (gitignored)
 ├── notebooks/          # Jupyter experiments
 ├── logs/               # run logs (gitignored)

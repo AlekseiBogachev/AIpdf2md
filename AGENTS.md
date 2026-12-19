@@ -15,6 +15,11 @@ An LLM-powered conversion workflow that parses PDF documents into Markdown text 
     `SqliteSaver` (DB path from `paths.checkpoint` in `config.yaml`, default
     `data/interim/checkpoints.sqlite`), resumable via `--resume`;
     tqdm progress and status narration.
+  - `repair.py` — broken-page repair pass (`aipdf2md repair`): heuristic
+    detection, optional LLM confirm, VLM re-transcription, strict
+    old-vs-new accept, backups under `paths.repair_backup_dir`.
+  - `mdtables.py` — Markdown pipe-table parsing and structural quality
+    heuristics (used by `repair.py` and by the JSON extraction stage).
   - `tools.py` — pipeline tools (LangChain `@tool` functions).
   - `prompts.py` — the stage's LLM/VLM prompts (English only).
 - `src/aipdf2md/config.py` — `config.yaml` loading (omegaconf, dataclass schema validation).

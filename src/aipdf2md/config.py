@@ -24,6 +24,7 @@ class PathsConfig:
     raw_dir: str = "./data/raw"
     processed_dir: str = "./data/processed"
     checkpoint: str = "data/interim/checkpoints.sqlite"
+    repair_backup_dir: str = "data/interim/repair_backup"
 
 
 @dataclass
@@ -57,6 +58,13 @@ class OcrConfig:
 
 
 @dataclass
+class RepairConfig:
+    """Broken-page repair pass settings."""
+
+    confirm_with_llm: bool = True
+
+
+@dataclass
 class LoggingConfig:
     """Log file settings."""
 
@@ -75,6 +83,7 @@ class Config:
     judge: JudgeConfig = field(default_factory=JudgeConfig)
     vlm: VlmConfig = field(default_factory=VlmConfig)
     ocr: OcrConfig = field(default_factory=OcrConfig)
+    repair: RepairConfig = field(default_factory=RepairConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
 
 

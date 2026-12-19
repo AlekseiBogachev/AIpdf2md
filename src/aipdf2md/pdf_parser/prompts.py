@@ -53,3 +53,40 @@ visible — images, diagrams, or a blank page — but never return an \
 empty response.
 - Output ONLY the Markdown content, no commentary.
 """
+
+CONFIRM_PROMPT = """\
+You verify candidates flagged by deterministic heuristics as pages \
+whose tables broke during the PDF-to-Markdown conversion of a \
+technical tooling catalog.
+
+Decide whether the page below is genuinely BROKEN, meaning its table \
+content is unusable: the table collapsed into a single cell, a single \
+line, or a run of prose; order codes are systematically truncated or \
+missing; or the page is clearly a product table whose table is absent \
+entirely. Ordinary imperfections (a few empty cells, a missing value \
+here and there, sparse or misaligned columns) are NOT broken.
+
+The heuristic signals that flagged this page are listed below — treat \
+them as hints, not as proof.
+
+Judge ONLY the page text between the markers.
+"""
+
+REPAIR_JUDGE_PROMPT = """\
+You compare two Markdown transcriptions of the same tooling-catalog \
+page and decide whether the NEW one is structurally strictly BETTER \
+than the OLD one.
+
+NEW is better only when ALL of the following hold:
+
+- Tables are rendered as proper Markdown tables (header row, separator \
+row, one row per entry) — at least as well as in OLD, and strictly \
+better where OLD collapsed a table into a single cell, a single line, \
+or a run of prose.
+- Order codes / article numbers in NEW are complete (not truncated, no \
+dangling trailing dashes, no missing values) wherever they are broken \
+in OLD, and no order code present in OLD is lost in NEW.
+- NEW does not lose content present in OLD.
+
+When in doubt, NEW is NOT better.
+"""

@@ -110,3 +110,52 @@ def convert(
     except FileNotFoundError as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(report)
+
+
+@cli.command(context_settings=_CONTEXT_SETTINGS)
+@click.option(
+    "--catalog",
+    "catalog",
+    default=None,
+    help="Restrict the run to one catalog name (with or without the "
+    "'_pages' suffix). Default: every catalog under paths.processed_dir.",
+)
+@click.option(
+    "--detect-only",
+    is_flag=True,
+    default=False,
+    help="Stop after detection: no LLM/VLM calls, nothing is "
+    "overwritten. The candidate list goes to the report and the log.",
+)
+@click.option(
+    "--config-path",
+    "-c",
+    type=click.Path(exists=False, path_type=Path),
+    default=None,
+    help="Path to config.yaml. Defaults to ./config.yaml.",
+)
+@click.option(
+    "--resume",
+    is_flag=True,
+    default=False,
+    help="Resume the run from its last checkpoint (same command line).",
+)
+def repair(
+    catalog: str | None,
+    detect_only: bool,
+    config_path: Path | None,
+    resume: bool,
+) -> None:
+    """Detect and repair pages whose tables broke during conversion."""
+    from aipdf2md.pdf_parser.repair import run
+
+    try:
+        report = run(
+            catalog=catalog,
+            detect_only=detect_only,
+            config_path=config_path,
+            resume=resume,
+        )
+    except FileNotFoundError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(report)

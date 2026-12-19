@@ -1,0 +1,528 @@
+"""Markdown pipe-table parsing and structural quality heuristics.
+
+The repair stage (``aipdf2md repair``) uses the heuristics to detect
+pages whose tables broke during conversion (collapsed tables, truncated
+order codes, vanished tables); the JSON extraction stage uses the parser
+to split pages into tables and context blocks.
+"""
+
+import logging
+import re
+from dataclasses import dataclass
+
+logger = logging.getLogger(__name__)
+
+#: Minimum length of a single cell for the collapsed-table signal.
+COLLAPSED_MIN_CELL_LEN = 500
+#: Minimum digit share inside a collapsed cell or on a suspicious page.
+MIN_DIGIT_DENSITY = 0.05
+#: Minimum trailing-dash rate of an order-code column.
+CODE_DASH_RATE_MIN = 0.5
+#: Minimum keyword hits for the page-level vanished-table signal.
+PAGE_KEYWORD_HITS_MIN = 2
+
+#: Header keywords marking the order-code column of a table.
+CODE_HEADER_KEYWORDS = (
+    "артикул",
+    "код для заказа",
+    "код заказа",
+    "обозначение",
+    "article",
+    "order code",
+    "designation",
+)
+
+#: Product-page vocabulary for the page-level vanished-table signal.
+CATALOG_KEYWORDS = (
+    "артикул",
+    "код для заказа",
+    "код заказа",
+    "обозначение",
+    "article",
+    "order code",
+    "designation",
+    "серия",
+    "размер",
+    "применимость",
+    "в наличии",
+    "din",
+    "iso",
+    "гост",
+    "dc",
+    "dmm",
+    "oal",
+    "lpr",
+    "lu",
+    "zeff",
+    "dcon",
+    "apmx",
+    "lcf",
+    "мм",
+    "mm",
+)
+
+_SEPARATOR_RE = re.compile(r"^\|?[\s:|-]+\|?$")
+
+
+@dataclass
+class PipeTable:
+    """A Markdown pipe table parsed from a page.
+
+    Attributes
+    ----------
+    header : list[str]
+        Header cells (column names as printed).
+    rows : list[list[str]]
+        Body rows; each row is a list of cell strings.
+    start_line : int
+        0-based index of the header line within the page text.
+    index : int
+        0-based ordinal of the table among the page's tables.
+    """
+
+    header: list[str]
+    rows: list[list[str]]
+    start_line: int
+    index: int
+
+
+def is_table_line(line: str) -> bool:
+    """Check whether a line belongs to a Markdown pipe table.
+
+    Parameters
+    ----------
+    line : str
+        The line to check.
+
+    Returns
+    -------
+    bool
+        True when the stripped line starts with ``|``.
+    """
+    return line.strip().startswith("|")
+
+
+def split_row(line: str) -> list[str]:
+    """Split a pipe-table line into stripped cells.
+
+    Parameters
+    ----------
+    line : str
+        A pipe-table row line.
+
+    Returns
+    -------
+    list[str]
+        The cell strings, without the outer pipes.
+    """
+    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+
+def _is_separator(line: str) -> bool:
+    """Check whether a line is a pipe-table separator row.
+
+    Parameters
+    ----------
+    line : str
+        The line to check.
+
+    Returns
+    -------
+    bool
+        True for lines like ``|---|---|``.
+    """
+    return bool(_SEPARATOR_RE.match(line.strip()))
+
+
+def find_tables(text: str) -> list[PipeTable]:
+    """Find and parse all pipe tables of a Markdown page.
+
+    A table is a header line, a separator line, and the consecutive
+    table lines after them. Lines between tables are left to the
+    surrounding context.
+
+    Parameters
+    ----------
+    text : str
+        The full page text.
+
+    Returns
+    -------
+    list[PipeTable]
+        The parsed tables in page order (possibly empty).
+    """
+    lines = text.splitlines()
+    tables: list[PipeTable] = []
+    i = 0
+    while i < len(lines) - 1:
+        if is_table_line(lines[i]) and _is_separator(lines[i + 1]):
+            header = split_row(lines[i])
+            rows: list[list[str]] = []
+            j = i + 2
+            while j < len(lines) and is_table_line(lines[j]):
+                rows.append(split_row(lines[j]))
+                j += 1
+            tables.append(
+                PipeTable(
+                    header=header,
+                    rows=rows,
+                    start_line=i,
+                    index=len(tables),
+                )
+            )
+            i = j
+        else:
+            i += 1
+    logger.debug("find_tables: found %d table(s)", len(tables))
+    return tables
+
+
+def strip_tables(text: str) -> str:
+    """Remove pipe-table lines from a page, keeping the text context.
+
+    Parameters
+    ----------
+    text : str
+        The full page text.
+
+    Returns
+    -------
+    str
+        The page text without any table lines.
+    """
+    return "\n".join(
+        line for line in text.splitlines() if not is_table_line(line)
+    )
+
+
+def digit_density(text: str) -> float:
+    """Compute the share of digit characters in a text.
+
+    Parameters
+    ----------
+    text : str
+        The text to measure.
+
+    Returns
+    -------
+    float
+        Digits / non-whitespace characters, 0.0 for an empty text.
+    """
+    chars = [c for c in text if not c.isspace()]
+    if not chars:
+        return 0.0
+    return sum(c.isdigit() for c in chars) / len(chars)
+
+
+def max_cell_len(table: PipeTable) -> int:
+    """Compute the length of the longest cell of a table.
+
+    Parameters
+    ----------
+    table : PipeTable
+        The table to measure.
+
+    Returns
+    -------
+    int
+        The longest cell length in characters (0 for an empty table).
+    """
+    cells = [cell for row in [table.header, *table.rows] for cell in row]
+    return max((len(cell) for cell in cells), default=0)
+
+
+def is_collapsed_table(table: PipeTable) -> bool:
+    """Check whether a table collapsed into one giant cell.
+
+    The signature: a single column, a very long cell, and a digit-dense
+    cell body (the whole original table glued together).
+
+    Parameters
+    ----------
+    table : PipeTable
+        The table to check.
+
+    Returns
+    -------
+    bool
+        True when the table looks collapsed.
+    """
+    if len(table.header) != 1 or max_cell_len(table) < COLLAPSED_MIN_CELL_LEN:
+        return False
+    body = " ".join(cell for row in [table.header, *table.rows] for cell in row)
+    return digit_density(body) >= MIN_DIGIT_DENSITY
+
+
+def find_code_column(table: PipeTable) -> int | None:
+    """Find the order-code column of a table by header keywords.
+
+    Multi-level headers may duplicate the keyword into several columns
+    (e.g. an empty ``Код для заказа`` next to ``Размеры (мм) - Код для
+    заказа``); the column with the fewest empty cells wins.
+
+    Parameters
+    ----------
+    table : PipeTable
+        The table to inspect.
+
+    Returns
+    -------
+    int | None
+        The 0-based column index, or None when no header cell matches
+        :data:`CODE_HEADER_KEYWORDS`.
+    """
+    candidates = [
+        idx
+        for idx, cell in enumerate(table.header)
+        if any(keyword in cell.lower() for keyword in CODE_HEADER_KEYWORDS)
+    ]
+    if not candidates:
+        return None
+    return min(candidates, key=lambda idx: empty_rate(table, idx))
+
+
+def _is_header_repeat(table: PipeTable, row: list[str]) -> bool:
+    """Check whether a body row repeats the table header.
+
+    Multi-section tables repeat their header as a body row; such rows
+    must not skew column statistics.
+
+    Parameters
+    ----------
+    table : PipeTable
+        The table the row belongs to.
+    row : list[str]
+        The body row to check.
+
+    Returns
+    -------
+    bool
+        True when the row's cells equal the header cells.
+    """
+    return row == table.header
+
+
+def _column_values(table: PipeTable, column: int) -> list[str]:
+    """Collect the non-missing cell values of a column.
+
+    Rows that repeat the header (multi-section tables) are skipped, as
+    are cells repeating the column's own header cell.
+
+    Parameters
+    ----------
+    table : PipeTable
+        The table to read.
+    column : int
+        The 0-based column index.
+
+    Returns
+    -------
+    list[str]
+        The cell values of rows that have the column.
+    """
+    return [
+        row[column]
+        for row in table.rows
+        if len(row) > column
+        and not _is_header_repeat(table, row)
+        and row[column] != table.header[column]
+    ]
+
+
+def trailing_dash_rate(table: PipeTable, column: int) -> float:
+    """Compute the share of column values ending with a dash.
+
+    Parameters
+    ----------
+    table : PipeTable
+        The table to measure.
+    column : int
+        The 0-based order-code column index.
+
+    Returns
+    -------
+    float
+        Dashed values / non-empty values (0.0 when there are none).
+    """
+    values = [v for v in _column_values(table, column) if v]
+    if not values:
+        return 0.0
+    return sum(v.rstrip().endswith("-") for v in values) / len(values)
+
+
+def empty_rate(table: PipeTable, column: int) -> float:
+    """Compute the share of empty cells in a column.
+
+    Parameters
+    ----------
+    table : PipeTable
+        The table to measure.
+    column : int
+        The 0-based column index.
+
+    Returns
+    -------
+    float
+        Empty cells / rows that have the column.
+    """
+    values = _column_values(table, column)
+    if not values:
+        return 0.0
+    return sum(not v for v in values) / len(values)
+
+
+def row_width_mismatches(table: PipeTable) -> int:
+    """Count rows whose cell count differs from the header's.
+
+    Parameters
+    ----------
+    table : PipeTable
+        The table to check.
+
+    Returns
+    -------
+    int
+        The number of mismatched rows.
+    """
+    return sum(len(row) != len(table.header) for row in table.rows)
+
+
+def shape_skeleton(value: str) -> str:
+    """Reduce a value to its shape skeleton for family comparison.
+
+    Letters become ``A``, digits become ``9``, everything else is kept,
+    so ``PM81-31-02040`` becomes ``AA99-99-99999``.
+
+    Parameters
+    ----------
+    value : str
+        The cell value.
+
+    Returns
+    -------
+    str
+        The skeleton string.
+    """
+    return "".join(
+        "A" if c.isalpha() else "9" if c.isdigit() else c for c in value
+    )
+
+
+def shape_outliers(table: PipeTable, column: int) -> list[int]:
+    """Find rows deviating from the column's modal shape skeleton.
+
+    The modal skeleton is the most frequent one (required share ≥ 80%
+    so mixed code families do not count); an outlier is a row whose
+    skeleton differs and which is dramatically shorter (≤ 70% of the
+    modal skeleton length — a truncation signature like ``PM81-31-``
+    among full ``PM81-31-02040`` codes).
+
+    Parameters
+    ----------
+    table : PipeTable
+        The table to check.
+    column : int
+        The 0-based order-code column index.
+
+    Returns
+    -------
+    list[int]
+        The 0-based row indices of the outliers (empty when the column
+        is homogeneous or has too few values).
+    """
+    values = [v for v in _column_values(table, column) if v]
+    if len(values) < 3:
+        return []
+    skeletons = [shape_skeleton(v) for v in values]
+    modal = max(set(skeletons), key=skeletons.count)
+    if skeletons.count(modal) < 0.8 * len(skeletons):
+        return []
+    return [
+        idx
+        for idx, (value, skeleton) in enumerate(zip(values, skeletons))
+        if skeleton != modal and len(value) <= 0.7 * len(modal)
+    ]
+
+
+#: Pre-compiled matchers: word boundaries for short ASCII codes
+#: (``din``, ``lu``, ``mm`` … must not match inside words), plain
+#: substring for everything else.
+def _compile_keyword(keyword: str) -> re.Pattern[str]:
+    """Compile one catalog keyword into a matching pattern.
+
+    Parameters
+    ----------
+    keyword : str
+        The keyword (lowercase).
+
+    Returns
+    -------
+    re.Pattern[str]
+        Word-boundary pattern for short ASCII codes, substring pattern
+        otherwise.
+    """
+    if keyword.isascii() and len(keyword) <= 4:
+        return re.compile(rf"\b{re.escape(keyword)}\b")
+    return re.compile(re.escape(keyword))
+
+
+_KEYWORD_PATTERNS = [_compile_keyword(k) for k in CATALOG_KEYWORDS]
+
+
+def keyword_hits(text: str) -> int:
+    """Count distinct catalog keywords present in a text.
+
+    Parameters
+    ----------
+    text : str
+        The page text.
+
+    Returns
+    -------
+    int
+        The number of distinct :data:`CATALOG_KEYWORDS` found.
+    """
+    lowered = text.lower()
+    return sum(bool(p.search(lowered)) for p in _KEYWORD_PATTERNS)
+
+
+def analyze_page(text: str) -> list[str]:
+    """Run all structural heuristics over one Markdown page.
+
+    Parameters
+    ----------
+    text : str
+        The full page text.
+
+    Returns
+    -------
+    list[str]
+        Sorted unique trigger labels (empty for a healthy page):
+        ``collapsed_table``, ``code_dash_rate``, ``code_empty``,
+        ``shape_outlier``, ``row_width_mismatch``, ``vanished_table``.
+    """
+    triggers: set[str] = set()
+    tables = find_tables(text)
+    for table in tables:
+        if is_collapsed_table(table):
+            triggers.add("collapsed_table")
+        column = find_code_column(table)
+        if column is not None:
+            if trailing_dash_rate(table, column) >= CODE_DASH_RATE_MIN:
+                triggers.add("code_dash_rate")
+            if empty_rate(table, column) > 0:
+                triggers.add("code_empty")
+            if shape_outliers(table, column):
+                triggers.add("shape_outlier")
+        if row_width_mismatches(table):
+            triggers.add("row_width_mismatch")
+    if (
+        not tables
+        and digit_density(text) >= MIN_DIGIT_DENSITY
+        and keyword_hits(text) >= PAGE_KEYWORD_HITS_MIN
+    ):
+        triggers.add("vanished_table")
+    result = sorted(triggers)
+    if result:
+        logger.debug("analyze_page: triggers=%s", result)
+    return result
