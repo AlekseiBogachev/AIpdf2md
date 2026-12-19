@@ -12,8 +12,15 @@ A result is ACCEPTABLE when the text is coherent, readable, and appears \
 complete for the page. A result is UNACCEPTABLE when it is empty, mostly \
 garbled or random characters, obvious mojibake (a corrupted text layer), \
 or clearly missing the page's main content (e.g. a dense catalog page \
-yielding only a few words). Tables may be imperfect; that alone does not \
-make a result unacceptable as long as the data is readable.
+yielding only a few words).
+
+Table structure matters. When the page's main content is a table, an \
+acceptable result preserves it as a Markdown table with a header row, a \
+separator row, and one row per entry. A table collapsed into a single \
+cell or a single line, or order codes that are visibly truncated or \
+missing, make the result UNACCEPTABLE. Imperfect but readable tables \
+(several misaligned cells, a missing value here and there) remain \
+acceptable.
 
 Long texts are shortened for review: the marker
 `<<< MIDDLE OF THE PAGE OMITTED FOR LENGTH >>>` means the middle of the
@@ -28,7 +35,15 @@ You are given an image of a single PDF page from a technical tooling \
 catalog. Transcribe the page content into clean Markdown:
 
 - Preserve the logical reading order of the page.
-- Render tables as Markdown tables, keeping every row and column.
+- Render every table as a proper Markdown table: a header row, a \
+separator row, and exactly one row per entry. NEVER collapse a table \
+into a single cell, a single line, or a run of prose.
+- If a table is too wide or too long, render it as several Markdown \
+tables over row ranges, repeating the header each time — never compress \
+or merge rows to save space.
+- Copy order codes, article numbers, and part numbers character for \
+character; never truncate, abbreviate, or complete them by guessing. If \
+a character is unreadable, write `[?]` in its place.
 - Keep headings, lists, part numbers, and technical values exactly as \
 printed (do not translate or normalize them).
 - Describe meaningful images or diagrams in one short sentence each, \
