@@ -33,6 +33,8 @@ An LLM-powered conversion workflow that parses PDF documents into Markdown text 
   - `schema.py` — pydantic schemas (`CatalogCard`, `TableExtraction`,
     `ToolRecord`).
   - `normalize.py` — deterministic raw-cell → typed-value normalization.
+  - `validate.py` — output validation (`aipdf2md validate`): schema,
+    cross-record and coverage checks, exit-code gate for DB loads.
   - `prompts.py` — the stage's LLM prompts (English only).
 - `src/aipdf2md/config.py` — `config.yaml` loading (omegaconf, dataclass schema validation).
 - `src/aipdf2md/log.py` — logging setup (module `logging`, files under `logs/`)

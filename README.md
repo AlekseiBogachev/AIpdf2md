@@ -64,6 +64,7 @@ flowchart TD
 | `aipdf2md.json_extractor.pipeline` | LangGraph extraction pipeline (`aipdf2md extract`): per-table-chunk LLM extraction, card backfill, page merges, idempotent JSONL block writes, checkpointed resume. |
 | `aipdf2md.json_extractor.schema` | Pydantic schemas of the extraction stage (`CatalogCard`, `TableExtraction`, `ToolRecord`). |
 | `aipdf2md.json_extractor.normalize` | Deterministic raw-cell → typed-value normalization (decimal commas, ranges, verbatim strings). |
+| `aipdf2md.json_extractor.validate` | Output validation (`aipdf2md validate`): schema, cross-record and coverage checks, exit-code gate. |
 | `aipdf2md.json_extractor.prompts` | LLM prompts of the extraction stage (English only). |
 | `aipdf2md.config` | `config.yaml` and `.env` loading (omegaconf structured config + dotenv). |
 | `aipdf2md.log` | Logging setup and CSV conversion statistics under `logs/`. |
@@ -328,6 +329,31 @@ uv run aipdf2md extract --catalog stratec-tactic-metchiki-2026
 uv run aipdf2md extract                      # all catalogs
 uv run aipdf2md extract --retry-failed       # reprocess failed chunks
 uv run aipdf2md extract --resume             # continue an interrupted run
+```
+
+## Validating JSONL
+
+`aipdf2md validate` gates the extraction output before any downstream
+consumer (a DB loader can simply call it first). Per catalog it checks
+`<catalog>.jsonl`:
+
+- **per line**: parses and validates against the `ToolRecord` schema;
+- **cross-record**: duplicate `id`s, empty `article`s, `tool` records
+  with null `tool_type`/`operation`, parameter values outside the
+  `number | string | [min, max]` domain;
+- **coverage**: the catalog is re-scanned with `mdtables` and compared
+  against the records, `<catalog>.failures.jsonl` and the
+  `<catalog>.pages.jsonl` audit — table-bearing pages with zero
+  records and no legitimate explanation (all tables classified
+  `toc`/`material_groups`/`other`) are listed.
+
+Hard failures (unparseable line, schema/domain violation, duplicate
+id) set a **non-zero exit code**; soft findings are report-only.
+
+```sh
+uv run aipdf2md validate                          # all catalogs
+uv run aipdf2md validate --catalog stratec-gesac-razvertki-2025
+uv run aipdf2md validate && echo "safe to load"   # exit-code gate
 ```
 
 ## Installation

@@ -202,6 +202,34 @@ def cards(catalog: str | None, force: bool, config_path: Path | None) -> None:
     "'_pages' suffix). Default: every catalog under paths.processed_dir.",
 )
 @click.option(
+    "--config-path",
+    "-c",
+    type=click.Path(exists=False, path_type=Path),
+    default=None,
+    help="Path to config.yaml. Defaults to ./config.yaml.",
+)
+def validate(catalog: str | None, config_path: Path | None) -> None:
+    """Validate the extraction JSONL (schema, duplicates, coverage)."""
+    from aipdf2md.json_extractor.validate import run
+
+    try:
+        report, ok = run(catalog=catalog, config_path=config_path)
+    except FileNotFoundError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(report)
+    if not ok:
+        raise SystemExit(1)
+
+
+@cli.command(context_settings=_CONTEXT_SETTINGS)
+@click.option(
+    "--catalog",
+    "catalog",
+    default=None,
+    help="Restrict the run to one catalog name (with or without the "
+    "'_pages' suffix). Default: every catalog under paths.processed_dir.",
+)
+@click.option(
     "--limit",
     "limit",
     type=click.IntRange(min=1),
