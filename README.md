@@ -237,8 +237,10 @@ Overwritten originals are backed up to
 `<paths.repair_backup_dir>/<timestamp>/<catalog>/page_NNN.md`.
 
 The pass is checkpointed into `paths.checkpoint` (thread ids carry the
-`repair-` prefix) and resumes with `--resume`, like the conversion.
-Start with a dry run — the candidate list costs no LLM calls:
+`repair-` prefix) and resumes with `--resume`, like the conversion. A
+tqdm progress bar (catalogs + candidate pages) and status narration
+show the run's decisions live. Start with a dry run — the candidate
+list costs no LLM calls:
 
 ```sh
 uv run aipdf2md repair --detect-only        # list suspects, touch nothing
@@ -378,7 +380,8 @@ reprocessed with `--retry-failed`. Every page is also audited in
 `<catalog>.pages.jsonl` (table kinds, record counts) for the coverage
 cross-check of `aipdf2md validate`. The graph is checkpointed into
 `paths.extraction_checkpoint` (thread ids carry the `extract-` prefix);
-`--resume` repeats the same command. Start with a pilot:
+`--resume` repeats the same command. A tqdm progress bar (catalogs +
+pages) and status narration show the run live. Start with a pilot:
 
 ```sh
 uv run aipdf2md extract --catalog stratec-gesac-razvertki-2025 --limit 5
@@ -503,7 +506,7 @@ repair:                  # the broken-page repair pass (see "Repairing
                          # spending VLM calls on them
 
 extract:                 # the JSON extraction stage (see "Catalog cards")
-  model: google/gemini-3.5-flash
+  model: qwen/qwen3-235b-a22b-2507
   temperature: 0.0
   max_tokens: 32768      # cap on a single card/table response; reasoning
                          # models may burn 16K on thinking before emitting
@@ -639,8 +642,10 @@ docling+OCR, VLM, or VLM (failed)).
 
 ```
 AIpdf2md/
-├── src/aipdf2md/       # the package: cli (group), config, log
+├── src/aipdf2md/       # the package: cli (group), config, log, progress
 │   └── pdf_parser/     # the PDF → Markdown stage: pipeline, tools, prompts
+│   └── json_extractor/ # the Markdown → JSON stage: pipeline, cards,
+│                       # schema, normalize, validate, prompts
 ├── data/
 │   ├── raw/            # source PDFs (gitignored)
 │   ├── interim/        # intermediate files: checkpoints.sqlite,

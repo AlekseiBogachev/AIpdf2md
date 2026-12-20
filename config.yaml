@@ -41,7 +41,7 @@ repair:                    # broken-page repair pass (aipdf2md repair)
                            # spending VLM calls on them
 
 extract:                   # JSON extraction stage (aipdf2md cards/extract)
-  model: google/gemini-3.5-flash
+  model: qwen/qwen3-235b-a22b-2507
   temperature: 0.0
   max_tokens: 32768        # cap on a single card/table response; reasoning
                            # models may burn 16K on thinking before emitting
