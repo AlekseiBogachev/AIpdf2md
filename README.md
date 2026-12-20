@@ -289,9 +289,11 @@ pages are always taken, then pages with table-of-contents/legend
 markers (heading stems like `обозначени`/`номенклатур` — matched in
 headings only, so product tables don't false-match — plus the phrase
 `обрабатываемых материалов` anywhere) in ascending order, capped at 12
-pages. Existing cards are kept unless `--force` is given; the
-extraction pipeline lazily rebuilds missing cards with the same
-builder.
+pages. The manufacturer is normalized to a canonical uppercase register
+at build time (a case-insensitive brand map, e.g. `Tactic` → `TACTIC`;
+unknown brands pass through as-is with a logged warning). Existing
+cards are kept unless `--force` is given; the extraction pipeline
+lazily rebuilds missing cards with the same builder.
 
 ```sh
 uv run aipdf2md cards                    # build every missing card
@@ -327,7 +329,10 @@ Each record (`ToolRecord`) carries the order code, provenance
 (catalog, page, page file, table index), manufacturer, record kind
 (`tool` / `spare_part` / `cutting_conditions`), the series facts
 (backfilled from the catalog card — see `filled_from_card`), typed
-parameters and extraction warnings:
+parameters and extraction warnings. The `series` is validated against
+the card and the page text: a model-given series that appears in
+neither is dropped with a `warnings` entry (the model occasionally
+hallucinates one, e.g. from a column letter).
 
 ```json
 {

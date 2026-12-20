@@ -56,6 +56,43 @@ CARD_TITLE_PAGES = 3
 #: and designation systems also live at the end of catalogs.
 CARD_TAIL_PAGES = 4
 
+#: Canonical manufacturer brands (case-insensitive lookup).
+KNOWN_BRANDS = {"gesac": "GESAC", "tactic": "TACTIC"}
+
+
+def normalize_manufacturer(value: str | None, catalog: str) -> str | None:
+    """Normalize the card's manufacturer to the canonical register.
+
+    Parameters
+    ----------
+    value : str | None
+        The manufacturer the model returned (may be null or oddly
+        cased, e.g. ``"Tactic"``).
+    catalog : str
+        The catalog id (the directory name is the brand fallback).
+
+    Returns
+    -------
+    str | None
+        The canonical uppercase brand; the value as-is with a logged
+        warning for unknown brands; the directory-derived brand when
+        the model returned nothing; None when no brand is known.
+    """
+    if value is not None and value.strip():
+        canonical = KNOWN_BRANDS.get(value.strip().lower())
+        if canonical is not None:
+            return canonical
+        logger.warning(
+            "unknown manufacturer brand in the card for %s: %r",
+            catalog,
+            value,
+        )
+        return value
+    for key, brand in KNOWN_BRANDS.items():
+        if key in catalog.lower():
+            return brand
+    return None
+
 
 def _narrate(message: str) -> None:
     """Emit a user-facing status line and mirror it into the log.
@@ -330,6 +367,7 @@ def build_card(
     card = llm.invoke(prompt)
     card.catalog = catalog
     card.source_pages = pages
+    card.manufacturer = normalize_manufacturer(card.manufacturer, catalog)
     logger.info(
         "card for %s: manufacturer=%s, %d series",
         catalog,

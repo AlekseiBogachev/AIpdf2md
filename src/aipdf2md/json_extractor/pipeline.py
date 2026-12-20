@@ -499,6 +499,48 @@ def manufacturer_from_name(catalog: str) -> str | None:
     return None
 
 
+def resolve_series(
+    model_series: str | None,
+    card: CatalogCard,
+    page_series: list[str],
+    page_text: str,
+) -> tuple[str | None, str | None]:
+    """Validate the model-given series against the card and the page.
+
+    A series is accepted only when the catalog card knows it or it is
+    printed on the page itself; otherwise it is dropped with a warning
+    (the model sometimes hallucinates a series, e.g. from a column
+    letter). With no model-given series, a single card series matched
+    on the page is used.
+
+    Parameters
+    ----------
+    model_series : str | None
+        The series the extraction model returned.
+    card : CatalogCard
+        The catalog card.
+    page_series : list[str]
+        Card series codes found on the page.
+    page_text : str
+        The full page text.
+
+    Returns
+    -------
+    tuple[str | None, str | None]
+        The accepted series (or None) and an optional warning.
+    """
+    if model_series is not None:
+        if model_series in card.series_map or model_series in page_text:
+            return model_series, None
+        return None, (
+            f"series {model_series!r} dropped: neither in the catalog "
+            "card nor printed on the page"
+        )
+    if len(page_series) == 1:
+        return page_series[0], None
+    return None, None
+
+
 def make_record_id(
     catalog: str,
     page: int,
@@ -561,6 +603,7 @@ def records_from_extraction(
     row_offset: int,
     card: CatalogCard,
     page_series: list[str],
+    page_text: str,
     manufacturer: str,
 ) -> list[ToolRecord]:
     """Assemble typed records from one table extraction.
@@ -583,6 +626,8 @@ def records_from_extraction(
         The catalog card (series backfill source).
     page_series : list[str]
         Card series codes matched on the page.
+    page_text : str
+        The full page text (series validation source).
     manufacturer : str
         Resolved manufacturer.
 
@@ -594,14 +639,16 @@ def records_from_extraction(
     kind = _RECORD_KIND.get(extraction.table_kind)
     if kind is None:
         return []
-    series = extraction.series or (
-        page_series[0] if len(page_series) == 1 else None
+    series, series_warning = resolve_series(
+        extraction.series, card, page_series, page_text
     )
     entry = card.series_map.get(series) if series else None
     records = []
     for item_idx, item in enumerate(extraction.items):
         article = item.article.strip()
         warnings = list(extraction.warnings)
+        if series_warning is not None:
+            warnings.append(series_warning)
         if not article:
             warnings.append("empty article")
         parameters = [
@@ -1055,6 +1102,7 @@ def _node_assemble(state: ExtractState) -> dict:
         row_offset=block["row_offset"],
         card=card,
         page_series=state["page_series"],
+        page_text=page_file.read_text(encoding="utf-8"),
         manufacturer=manufacturer,
     )
     update["page_records"] = [
