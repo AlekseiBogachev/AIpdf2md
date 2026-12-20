@@ -607,6 +607,120 @@ def toc_scramble(
     return bare_numbers >= bare_min
 
 
+def multi_code_cell(table: PipeTable, column: int) -> bool:
+    """Check whether the order-code column contains multi-code cells.
+
+    A rowspan group glued by conversion produces cells like
+    ``TT-NR200.060.R005 TT-NR200.060.R010`` — multiple codes in one cell
+    separated by whitespace, all sharing the column's shape skeleton
+    (same code family).
+
+    Parameters
+    ----------
+    table : PipeTable
+        The table to check.
+    column : int
+        The 0-based order-code column index.
+
+    Returns
+    -------
+    bool
+        True when at least one cell contains two or more code-shaped
+        parts.
+    """
+    values = [v for v in _column_values(table, column) if v]
+    for value in values:
+        parts = value.split()
+        if len(parts) >= 2:
+            skeletons = [shape_skeleton(p) for p in parts]
+            # All parts should share the same shape (same code family)
+            if len(set(skeletons)) == 1:
+                return True
+    return False
+
+
+def multi_value_cell(table: PipeTable, min_rows: int = 2) -> bool:
+    """Check whether a column has multiple rows with multi-number cells.
+
+    Cells like ``0.1 0.05`` or ``20 22`` in the same column indicate
+    rowspan values that should have been split. Legitimate
+    multi-applicability rows (one code, several sizes) also match —
+    the text-confirm step is the precision filter for this trigger.
+
+    Parameters
+    ----------
+    table : PipeTable
+        The table to check.
+    min_rows : int
+        Minimum number of rows with multi-number cells to trigger.
+
+    Returns
+    -------
+    bool
+        True when at least ``min_rows`` rows contain multi-number cells
+        in the same column.
+    """
+    for col_idx in range(len(table.header)):
+        count = 0
+        for row in table.rows:
+            if len(row) <= col_idx:
+                continue
+            cell = row[col_idx].strip()
+            # Pattern: two or more numbers separated by whitespace
+            if _MULTI_VALUE_RE.match(cell):
+                count += 1
+        if count >= min_rows:
+            return True
+    return False
+
+
+def sparse_table(table: PipeTable, empty_rate_min: float = 0.3) -> bool:
+    """Check whether a table is suspiciously sparse.
+
+    A table (≥5 rows) with many empty cells AND at least one fully-empty
+    column suggests image-glyph markers (○/●/√) that were not
+    transcribed. The fully-empty-column condition is the measured
+    precision filter: plain ≥30% emptiness also hits healthy
+    coating-availability tables with sparse ● blocks.
+
+    Parameters
+    ----------
+    table : PipeTable
+        The table to check.
+    empty_rate_min : float
+        Minimum share of empty cells to trigger.
+
+    Returns
+    -------
+    bool
+        True when the table is sparse and has a fully-empty column.
+    """
+    if len(table.rows) < 5:
+        return False
+    total_cells = len(table.rows) * len(table.header)
+    if total_cells == 0:
+        return False
+    empty_count = sum(
+        1 for row in table.rows for cell in row if not cell.strip()
+    )
+    if empty_count / total_cells < empty_rate_min:
+        return False
+    # Check for fully-empty columns
+    for col_idx in range(len(table.header)):
+        column_values = [
+            row[col_idx] for row in table.rows if len(row) > col_idx
+        ]
+        if column_values and all(not v.strip() for v in column_values):
+            return True
+    return False
+
+
+#: Multi-value cell pattern: two or more numbers separated by whitespace.
+_MULTI_VALUE_RE = re.compile(
+    r"^\d+(?:[.,]\d+)?\s+\d+(?:[.,]\d+)?(?:\s+\d+(?:[.,]\d+)?)*$"
+)
+
+
 def analyze_page(
     text: str,
     thresholds: HeuristicsConfig | None = None,
@@ -627,7 +741,8 @@ def analyze_page(
         Sorted unique trigger labels (empty for a healthy page):
         ``collapsed_table``, ``code_dash_rate``, ``code_empty``,
         ``shape_outlier``, ``row_width_mismatch``, ``vanished_table``,
-        ``toc_scramble``.
+        ``toc_scramble``, ``multi_code_cell``, ``multi_value_cell``,
+        ``sparse_table``.
     """
     if thresholds is None:
         thresholds = HeuristicsConfig()
@@ -667,6 +782,14 @@ def analyze_page(
         thresholds.scramble_bare_number_lines_min,
     ):
         triggers.add("toc_scramble")
+    for table in tables:
+        column = find_code_column(table)
+        if column is not None and multi_code_cell(table, column):
+            triggers.add("multi_code_cell")
+        if multi_value_cell(table, thresholds.multi_value_rows_min):
+            triggers.add("multi_value_cell")
+        if sparse_table(table, thresholds.sparse_empty_rate):
+            triggers.add("sparse_table")
     result = sorted(triggers)
     if result:
         logger.debug("analyze_page: triggers=%s", result)

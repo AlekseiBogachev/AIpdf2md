@@ -73,6 +73,12 @@ empty cells and cells whose column is another order-code column. Keep \
 availability/applicability symbols (● ○ √ ⨯) as raw strings.
 - Skip body rows that merely repeat the header (multi-section tables). \
 Never invent rows, codes, or values.
+- Split-and-fill glued cells: if an order-code cell contains multiple \
+codes glued together (e.g. ``TT-NR200.060.R005 TT-NR200.060.R010``), \
+create one item per code, duplicating the parameter values from that \
+row. If a parameter cell contains multiple values glued together (e.g. \
+``0.1 0.05``), create one item per value, duplicating the other \
+parameters.
 - Table-level fields (series, tool_type, operation, designation, \
 standard, tool_material, workpiece_materials, compatible_tools, \
 cutting_conditions): fill them from the table itself, the page \
@@ -102,6 +108,10 @@ cutting_conditions) come from the page context or the card slice; \
 leave null when not stated.
 - Always add a warning noting the page was extracted from broken raw \
 text.
+- Split-and-fill glued cells: if an order-code cell contains multiple \
+codes glued together, create one item per code, duplicating the \
+parameter values. If a parameter cell contains multiple values glued \
+together, create one item per value, duplicating the other parameters.
 
 Output only the structured result.
 """

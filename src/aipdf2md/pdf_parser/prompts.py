@@ -18,9 +18,12 @@ Table structure matters. When the page's main content is a table, an \
 acceptable result preserves it as a Markdown table with a header row, a \
 separator row, and one row per entry. A table collapsed into a single \
 cell or a single line, or order codes that are visibly truncated or \
-missing, make the result UNACCEPTABLE. Imperfect but readable tables \
-(several misaligned cells, a missing value here and there) remain \
-acceptable.
+missing, make the result UNACCEPTABLE. Glued order codes (multiple \
+codes in one cell, e.g. ``TT-NR200.060.R005 TT-NR200.060.R010``) or a \
+mostly-empty column against filled siblings (coating markers like \
+○/●/√ that were not transcribed) also make the result UNACCEPTABLE. \
+Imperfect but readable tables (several misaligned cells, a missing \
+value here and there) remain acceptable.
 
 Long texts are shortened for review: the marker
 `<<< MIDDLE OF THE PAGE OMITTED FOR LENGTH >>>` means the middle of the
@@ -38,6 +41,14 @@ catalog. Transcribe the page content into clean Markdown:
 - Render every table as a proper Markdown table: a header row, a \
 separator row, and exactly one row per entry. NEVER collapse a table \
 into a single cell, a single line, or a run of prose.
+- One order code per row: if a cell contains multiple codes glued \
+together (e.g. ``TT-NR200.060.R005 TT-NR200.060.R010``), split them \
+into separate rows, duplicating the other column values.
+- Repeat rowspan values per row: if a value spans several rows in the \
+original, write it in each row, not just the first.
+- Transcribe symbol-image cells as their symbol: coating or \
+availability markers printed as images (○/●/√) become the \
+corresponding character, not an empty cell.
 - If a table is too wide or too long, render it as several Markdown \
 tables over row ranges, repeating the header each time — never compress \
 or merge rows to save space.
@@ -90,7 +101,10 @@ better where OLD collapsed a table into a single cell, a single line, \
 or a run of prose.
 - Order codes / article numbers in NEW are complete (not truncated, no \
 dangling trailing dashes, no missing values) wherever they are broken \
-in OLD, and no order code present in OLD is lost in NEW.
+in OLD, and no order code present in OLD is lost in NEW. NEW is \
+better when codes glued in OLD (multiple codes in one cell) are split \
+into separate rows, or when empty marker cells in OLD are filled with \
+the correct symbols (○/●/√).
 - NEW does not lose content present in OLD.
 
 When in doubt, NEW is NOT better.

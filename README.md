@@ -213,10 +213,16 @@ and scored by structural heuristics:
 | `row_width_mismatch` | Rows whose cell count differs from the header. |
 | `vanished_table` | No pipe table on a digit-dense page with catalog vocabulary (order-code headers, standards, parameter codes) — the table disappeared during conversion. |
 | `toc_scramble` | TOC-like page (a contents heading or several `●`-titles without digits) with column-scramble signatures: two page numbers glued in one cell (`038 084`), page numbers dumped as bare-number lines, or `●`-titles detached from their numbers. Goes through the confirm step. |
+| `multi_code_cell` | An order-code cell contains multiple codes glued together (e.g. `TT-NR200.060.R005 TT-NR200.060.R010`) — a rowspan group merged by conversion. |
+| `multi_value_cell` | ≥2 rows contain multi-number cells in the same column (e.g. `0.1 0.05`, `20 22`) — rowspan values that should have been split. |
+| `sparse_table` | Table (≥5 rows) with ≥30% empty cells AND at least one fully-empty column — image-glyph markers (○/●/√) that were not transcribed. Skips the confirm step. |
 
 Manual page lists bypass detection and the confirm step (the user is
-the confirmation); `toc_scramble` candidates go through the LLM confirm
-like the other non-`collapsed_table` triggers.
+the confirmation); `toc_scramble`, `multi_code_cell`, and
+`multi_value_cell` candidates go through the LLM confirm like the other
+non-`collapsed_table` triggers; `sparse_table` skips the confirm step
+(image glyphs are invisible to text heuristics and the text judge
+alike).
 
 The order-code column is found by header keywords (`артикул`, `код для
 заказа`, `код заказа`, `обозначение`, and English counterparts); with

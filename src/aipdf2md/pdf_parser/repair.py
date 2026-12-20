@@ -601,10 +601,18 @@ def _node_confirm(state: RepairState) -> dict:
     candidate = state["candidates"][state["page_idx"]]
     old_text = Path(candidate["page_file"]).read_text(encoding="utf-8")
     triggers = candidate["triggers"]
-    if "manual" in triggers or "collapsed_table" in triggers:
+    if (
+        "manual" in triggers
+        or "collapsed_table" in triggers
+        or "sparse_table" in triggers
+    ):
         # Manual pages: the user IS the confirmation. Collapsed tables:
         # a structural certainty (a single digit-dense giant cell), and
         # an LLM verdict on a truncated excerpt only adds false alarms.
+        # Sparse tables: the defect mechanism is image glyphs (○/●/√)
+        # invisible to text heuristics and to the text judge alike —
+        # only the VLM adjudicates, and the accept gate keeps the
+        # original when the cells are genuinely empty.
         return {"confirmed": True, "old_text": old_text}
     if not cfg.pdf_parser.repair.confirm_with_llm:
         return {"confirmed": True, "old_text": old_text}
