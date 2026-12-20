@@ -10,6 +10,8 @@ import logging
 import re
 from dataclasses import dataclass
 
+from aipdf2md.config import HeuristicsConfig
+
 logger = logging.getLogger(__name__)
 
 #: Minimum length of a single cell for the collapsed-table signal.
@@ -240,7 +242,11 @@ def max_cell_len(table: PipeTable) -> int:
     return max((len(cell) for cell in cells), default=0)
 
 
-def is_collapsed_table(table: PipeTable) -> bool:
+def is_collapsed_table(
+    table: PipeTable,
+    min_cell_len: int = COLLAPSED_MIN_CELL_LEN,
+    min_density: float = MIN_DIGIT_DENSITY,
+) -> bool:
     """Check whether a table collapsed into one giant cell.
 
     The signature: a single column, a very long cell, and a digit-dense
@@ -250,16 +256,20 @@ def is_collapsed_table(table: PipeTable) -> bool:
     ----------
     table : PipeTable
         The table to check.
+    min_cell_len : int
+        Minimum length of the giant cell.
+    min_density : float
+        Minimum digit share inside the cell.
 
     Returns
     -------
     bool
         True when the table looks collapsed.
     """
-    if len(table.header) != 1 or max_cell_len(table) < COLLAPSED_MIN_CELL_LEN:
+    if len(table.header) != 1 or max_cell_len(table) < min_cell_len:
         return False
     body = " ".join(cell for row in [table.header, *table.rows] for cell in row)
-    return digit_density(body) >= MIN_DIGIT_DENSITY
+    return digit_density(body) >= min_density
 
 
 def find_code_column(table: PipeTable) -> int | None:
@@ -518,7 +528,7 @@ def _bullet_lines_without_digits(text: str) -> int:
     )
 
 
-def _toc_gate(text: str) -> bool:
+def _toc_gate(text: str, bullet_min: int = TOC_BULLET_LINES_MIN) -> bool:
     """Check whether a page looks like a table of contents / structure.
 
     The gate: a TOC heading stem, or several ``●``-terminated titles
@@ -529,6 +539,8 @@ def _toc_gate(text: str) -> bool:
     ----------
     text : str
         The page text.
+    bullet_min : int
+        Minimum digit-less ``●``-lines opening the gate.
 
     Returns
     -------
@@ -541,10 +553,16 @@ def _toc_gate(text: str) -> bool:
             "содержан" in lowered or "оглавлен" in lowered
         ):
             return True
-    return _bullet_lines_without_digits(text) >= TOC_BULLET_LINES_MIN
+    return _bullet_lines_without_digits(text) >= bullet_min
 
 
-def toc_scramble(text: str, tables: list[PipeTable]) -> bool:
+def toc_scramble(
+    text: str,
+    tables: list[PipeTable],
+    bullet_min: int = TOC_BULLET_LINES_MIN,
+    multi_min: int = SCRAMBLE_MULTI_NUMBER_CELLS_MIN,
+    bare_min: int = SCRAMBLE_BARE_NUMBER_LINES_MIN,
+) -> bool:
     """Check whether a TOC-like page got column-scrambled.
 
     A 2–3-column table of contents read in the wrong order leaves
@@ -560,15 +578,21 @@ def toc_scramble(text: str, tables: list[PipeTable]) -> bool:
         The page text.
     tables : list[PipeTable]
         The page's parsed tables.
+    bullet_min : int
+        Minimum digit-less ``●``-lines (gate and standalone signal).
+    multi_min : int
+        Minimum cells gluing two numbers.
+    bare_min : int
+        Minimum bare-number lines.
 
     Returns
     -------
     bool
         True when the page looks like a scrambled TOC.
     """
-    if not _toc_gate(text):
+    if not _toc_gate(text, bullet_min):
         return False
-    if _bullet_lines_without_digits(text) >= TOC_BULLET_LINES_MIN:
+    if _bullet_lines_without_digits(text) >= bullet_min:
         return True
     multi_number_cells = sum(
         bool(_MULTI_NUMBER_CELL_RE.match(cell))
@@ -576,20 +600,26 @@ def toc_scramble(text: str, tables: list[PipeTable]) -> bool:
         for row in table.rows
         for cell in row
     )
-    if multi_number_cells >= SCRAMBLE_MULTI_NUMBER_CELLS_MIN:
+    if multi_number_cells >= multi_min:
         return True
     lines = [line.strip() for line in text.splitlines()]
     bare_numbers = sum(bool(_BARE_NUMBER_RE.match(line)) for line in lines)
-    return bare_numbers >= SCRAMBLE_BARE_NUMBER_LINES_MIN
+    return bare_numbers >= bare_min
 
 
-def analyze_page(text: str) -> list[str]:
+def analyze_page(
+    text: str,
+    thresholds: HeuristicsConfig | None = None,
+) -> list[str]:
     """Run all structural heuristics over one Markdown page.
 
     Parameters
     ----------
     text : str
         The full page text.
+    thresholds : HeuristicsConfig | None, optional
+        Suspicion thresholds of the detector; defaults to the module
+        constants (the behavior the corpus was validated with).
 
     Returns
     -------
@@ -599,14 +629,23 @@ def analyze_page(text: str) -> list[str]:
         ``shape_outlier``, ``row_width_mismatch``, ``vanished_table``,
         ``toc_scramble``.
     """
+    if thresholds is None:
+        thresholds = HeuristicsConfig()
     triggers: set[str] = set()
     tables = find_tables(text)
     for table in tables:
-        if is_collapsed_table(table):
+        if is_collapsed_table(
+            table,
+            thresholds.collapsed_min_cell_len,
+            thresholds.min_digit_density,
+        ):
             triggers.add("collapsed_table")
         column = find_code_column(table)
         if column is not None:
-            if trailing_dash_rate(table, column) >= CODE_DASH_RATE_MIN:
+            if (
+                trailing_dash_rate(table, column)
+                >= thresholds.code_dash_rate_min
+            ):
                 triggers.add("code_dash_rate")
             if empty_rate(table, column) > 0:
                 triggers.add("code_empty")
@@ -616,11 +655,17 @@ def analyze_page(text: str) -> list[str]:
             triggers.add("row_width_mismatch")
     if (
         not tables
-        and digit_density(text) >= MIN_DIGIT_DENSITY
-        and keyword_hits(text) >= PAGE_KEYWORD_HITS_MIN
+        and digit_density(text) >= thresholds.min_digit_density
+        and keyword_hits(text) >= thresholds.page_keyword_hits_min
     ):
         triggers.add("vanished_table")
-    if toc_scramble(text, tables):
+    if toc_scramble(
+        text,
+        tables,
+        thresholds.toc_bullet_lines_min,
+        thresholds.scramble_multi_number_cells_min,
+        thresholds.scramble_bare_number_lines_min,
+    ):
         triggers.add("toc_scramble")
     result = sorted(triggers)
     if result:

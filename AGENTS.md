@@ -16,12 +16,12 @@ will feed a technologist's assistant agent. There are no tests and no CI yet.
 - `src/aipdf2md/pdf_parser/` — the PDF → Markdown stage package:
   - `pipeline.py` — conversion workflow orchestration: a LangGraph
     `StateGraph` (file queue, quality triage, LLM judge) checkpointed with
-    `SqliteSaver` (DB path from `paths.checkpoint` in `config.yaml`, default
-    `data/interim/checkpoints.sqlite`), resumable via `--resume`;
+    `SqliteSaver` (DB path from `pdf_parser.checkpoint` in `config.yaml`,
+    default `data/interim/checkpoints.sqlite`), resumable via `--resume`;
     tqdm progress and status narration.
   - `repair.py` — broken-page repair pass (`aipdf2md repair`): heuristic
     detection, optional LLM confirm, VLM re-transcription, strict
-    old-vs-new accept, backups under `paths.repair_backup_dir`.
+    old-vs-new accept, backups under `pdf_parser.repair.backup_dir`.
   - `mdtables.py` — Markdown pipe-table parsing and structural quality
     heuristics (used by `repair.py` and by the JSON extraction stage).
   - `tools.py` — pipeline tools (LangChain `@tool` functions).
@@ -30,10 +30,10 @@ will feed a technologist's assistant agent. There are no tests and no CI yet.
   - `pipeline.py` — extraction workflow (`aipdf2md extract`): LangGraph
     `StateGraph` (per-table-chunk LLM extraction, card backfill, page
     merges, idempotent JSONL block writes) checkpointed with `SqliteSaver`
-    into `paths.extraction_checkpoint`, resumable via `--resume`.
+    into `json_extractor.checkpoint`, resumable via `--resume`.
   - `cards.py` — catalog cards (`aipdf2md cards`): per-catalog structured
     context (manufacturer, series map, units legend), written to
-    `<paths.extraction_dir>/<catalog>.card.json`.
+    `<json_extractor.output_dir>/<catalog>.card.json`.
   - `schema.py` — pydantic schemas (`CatalogCard`, `TableExtraction`,
     `ToolRecord`).
   - `normalize.py` — deterministic raw-cell → typed-value normalization.

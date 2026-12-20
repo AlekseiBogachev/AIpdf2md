@@ -3,62 +3,93 @@
 provider:
   base_url: https://openrouter.ai/api/v1
 
-paths:
-  raw_dir: ./data/raw                          # input PDFs for batch mode
-  processed_dir: ./data/processed              # final Markdown output
-  checkpoint: data/interim/checkpoints.sqlite  # LangGraph run checkpoints
-  repair_backup_dir: data/interim/repair_backup
-                                               # originals of repaired pages
-  extraction_dir: ./data/processed/extraction  # cards + extracted JSONL
-  extraction_checkpoint: data/interim/extraction.sqlite
-                                               # extract run checkpoints
+pdf_parser:                  # PDF -> Markdown stage: `aipdf2md convert` and
+                             # `aipdf2md repair` (repair also consumes this
+                             # group's judge/vlm/input_dir/output_dir/checkpoint
+                             # in addition to its own repair.* settings)
+  input_dir: ./data/raw      # source PDFs (batch convert + repair source)
+  output_dir: ./data/processed
+                             # converted Markdown (pages directories)
+  checkpoint: data/interim/checkpoints.sqlite
+                             # LangGraph run checkpoints (convert + repair)
 
-judge:                     # quality-judge LLM (conversion and repair verdicts)
-  model: google/gemini-3.5-flash-lite
-  temperature: 0.0
-  max_chars: 10000         # truncation limit for texts sent to the judge;
-                           # 0 = no truncation
-  max_tokens: 1024         # hard cap on the verdict generation — a runaway
-                           # response dies here, not at the model's 128K ceiling
-  timeout: 120             # per-request timeout, seconds
-  max_retries: 0           # client-side retries (0 = fail fast and escalate)
+  judge:                     # quality-judge LLM (conversion triage verdicts
+                             # and the repair pass's confirm/accept verdicts)
+    model: google/gemini-3.5-flash-lite
+    temperature: 0.0
+    max_chars: 10000         # truncation limit for texts sent to the judge;
+                             # 0 = no truncation
+    max_tokens: 1024         # hard cap on the verdict generation — a runaway
+                             # response dies here, not at the model's ceiling
+    timeout: 120             # per-request timeout, seconds
+    max_retries: 0           # client-side retries (0 = fail fast and escalate)
 
-vlm:                       # vision model, last-resort page transcription
-  model: google/gemini-4-hydrogen
-  temperature: 0.0
-  max_tokens: 16384        # client-side cap on output tokens (the largest
-                           # observed pages, ~25K chars, need roughly
-                           # 8-12K tokens); null = no cap (the model's own
-                           # limit applies — runaway risk)
-  dpi: 200                 # rasterization resolution for page images
-  retries: 3               # total attempts per page (1 = no retries)
+  vlm:                       # vision model, last-resort page transcription
+                             # (conversion fallback and repair)
+    model: google/gemini-4-hydrogen
+    temperature: 0.0
+    max_tokens: 16384        # client-side cap on output tokens (the largest
+                             # observed pages, ~25K chars, need roughly
+                             # 8-12K tokens); null = no cap (the model's own
+                             # limit applies — runaway risk)
+    dpi: 200                 # rasterization resolution for page images
+    retries: 3               # total attempts per page (1 = no retries)
 
-ocr:
-  dpi: 300                 # rasterization resolution used by docling OCR
+  ocr:
+    dpi: 300                 # rasterization resolution used by docling OCR
 
-repair:                    # broken-page repair pass (aipdf2md repair)
-  confirm_with_llm: true   # LLM-confirms heuristic candidates before
-                           # spending VLM calls on them
+  repair:                    # the broken-page repair pass (see README
+                             # "Repairing broken pages")
+    backup_dir: data/interim/repair_backup
+                             # originals of pages overwritten by repair
+    confirm_with_llm: true   # LLM-confirms heuristic candidates before
+                             # spending VLM calls on them
+    heuristics:              # suspicion thresholds of the repair detector
+                             # (defaults = behavior the corpus was validated
+                             # with; tune only with an accuracy sweep)
+      collapsed_min_cell_len: 500
+      min_digit_density: 0.05
+      code_dash_rate_min: 0.5
+      page_keyword_hits_min: 2
+      toc_bullet_lines_min: 3
+      scramble_multi_number_cells_min: 2
+      scramble_bare_number_lines_min: 3
+      multi_value_rows_min: 2
+      sparse_empty_rate: 0.3
 
-extract:                   # JSON extraction stage (aipdf2md cards/extract)
+json_extractor:              # Markdown -> JSON stage: `aipdf2md cards`,
+                             # `aipdf2md extract`, `aipdf2md validate`
+                             # (validate has no own settings; it reads this
+                             # group's input_dir/output_dir)
+  input_dir: ./data/processed
+                             # converted Markdown (= pdf_parser.output_dir
+                             # by default, but set independently)
+  output_dir: ./data/processed/extraction
+                             # cards + extracted JSONL + audit/failures
+  checkpoint: data/interim/extraction.sqlite
+                             # extract run checkpoints
+
   model: qwen/qwen3-235b-a22b-2507
   temperature: 0.0
-  max_tokens: 32768        # cap on a single card/table response; reasoning
-                           # models may burn 16K on thinking before emitting
-  timeout: 120             # per-request timeout, seconds
-  max_retries: 0           # client-side retries (0 = fail fast; failed
-                           # tables are reprocessed with --retry-failed)
-  max_rows_per_call: 60    # long tables are extracted in row ranges of
-                           # this size, header repeated
-  max_context_chars: 12000 # truncation limit for page/catalog context
-  card_max_context_chars: 60000
-                           # budget for the card-building prompt; when
-                           # exceeded, every picked page is truncated to
-                           # its fair share (head+tail), never the middle
-                           # pages wholesale
+  max_tokens: 32768          # cap on a single card/table response; reasoning
+                             # models may burn 16K on thinking before emitting
+  timeout: 120               # per-request timeout, seconds
+  max_retries: 0             # client-side retries (0 = fail fast; failed
+                             # tables are reprocessed with --retry-failed)
+
+  cards:                     # catalog-card building (aipdf2md cards)
+    max_context_chars: 60000 # budget for the card-building prompt; when
+                             # exceeded, every picked page is truncated to
+                             # its fair share (head+tail), never the middle
+                             # pages wholesale
+
+  extract:                   # per-table extraction (aipdf2md extract)
+    max_rows_per_call: 60    # long tables are extracted in row ranges of
+                             # this size, header repeated
+    max_context_chars: 12000 # truncation limit for page context
 
 logging:
-  level: INFO              # log level for the log file
-  dir: logs                # directory for timestamped log files
-  max_bytes: 10485760      # log file rotation threshold, bytes (10 MiB)
-  backup_count: 5          # number of rotated log files to keep
+  level: INFO                # log level for the log file
+  dir: logs                  # directory for timestamped log files
+  max_bytes: 10485760        # log file rotation threshold, bytes (10 MiB)
+  backup_count: 5            # number of rotated log files to keep

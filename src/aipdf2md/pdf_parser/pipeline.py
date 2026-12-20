@@ -300,16 +300,16 @@ def judge_quality(
         The verdict with a brief justification.
     """
     cfg = config if config is not None else _cfg()
-    excerpt = truncate_excerpt(text, int(cfg.judge.max_chars))
+    excerpt = truncate_excerpt(text, int(cfg.pdf_parser.judge.max_chars))
     prompt = f"{JUDGE_PROMPT}\n\nPage number: {page}\n---\n{excerpt}\n---"
     logger.debug("judge prompt for page %d:\n%s", page, prompt)
     judge = ChatOpenAI(
-        model=cfg.judge.model,
-        temperature=cfg.judge.temperature,
+        model=cfg.pdf_parser.judge.model,
+        temperature=cfg.pdf_parser.judge.temperature,
         base_url=cfg.provider.base_url,
-        max_tokens=cfg.judge.max_tokens,
-        timeout=cfg.judge.timeout,
-        max_retries=cfg.judge.max_retries,
+        max_tokens=cfg.pdf_parser.judge.max_tokens,
+        timeout=cfg.pdf_parser.judge.timeout,
+        max_retries=cfg.pdf_parser.judge.max_retries,
     ).with_structured_output(QualityAssessment)
     try:
         verdict = judge.invoke(prompt)
@@ -422,7 +422,7 @@ def _node_init_queue(state: PipelineState) -> dict:
     if state["input_file"] is not None:
         files = [state["input_file"]]
     else:
-        raw_dir = Path(str(cfg.paths.raw_dir))
+        raw_dir = Path(str(cfg.pdf_parser.input_dir))
         if not raw_dir.is_dir():
             return {
                 "files": [],
@@ -556,7 +556,9 @@ def _node_parse_ocr(state: PipelineState) -> dict:
     cfg = _cfg()
     pdf = state["files"][state["file_idx"]]
     page = state["page"]
-    _narrate(f"Page {page} — re-parsing with OCR at {cfg.ocr.dpi} DPI...")
+    _narrate(
+        f"Page {page} — re-parsing with OCR at {cfg.pdf_parser.ocr.dpi} DPI..."
+    )
     text = parse_page_docling.invoke(
         {"pdf_path": pdf, "page": page, "use_ocr": True}
     )
@@ -589,7 +591,7 @@ def _node_judge(state: PipelineState) -> dict:
     elif method is Method.PARSING:
         _narrate(
             f"Page {page} — text layer rejected ({verdict.reason}); "
-            f"escalating to OCR at {cfg.ocr.dpi} DPI"
+            f"escalating to OCR at {cfg.pdf_parser.ocr.dpi} DPI"
         )
     else:
         _narrate(
@@ -700,8 +702,8 @@ def _node_save(state: PipelineState) -> dict:
     log_page_stat(
         cfg.logging.dir,
         Path(pdf).name,
-        cfg.judge.model,
-        cfg.vlm.model,
+        cfg.pdf_parser.judge.model,
+        cfg.pdf_parser.vlm.model,
         page,
         method,
     )
@@ -969,7 +971,7 @@ def run(
         Single PDF to convert. None selects batch mode.
     output_file : str | Path | None, optional
         Output Markdown path for single-file mode. When omitted, the path
-        is derived from ``paths.processed_dir``.
+        is derived from ``pdf_parser.output_dir``.
     start : int | None, optional
         1-based first page (single-file mode). Defaults to the first page.
     end : int | None, optional
@@ -986,7 +988,7 @@ def run(
         Write each converted page to its own Markdown file instead of
         appending all pages to one output file. ``output_file`` then
         names the pages directory in single-file mode; batch mode writes
-        to ``<paths.processed_dir>/<stem>_pages/``. Fresh runs overwrite
+        to ``<pdf_parser.output_dir>/<stem>_pages/``. Fresh runs overwrite
         the pages of the converted range and never delete other files.
 
     Returns
@@ -1003,7 +1005,7 @@ def run(
         max_bytes=cfg.logging.max_bytes,
         backup_count=cfg.logging.backup_count,
     )
-    checkpoint_path = Path(str(cfg.paths.checkpoint))
+    checkpoint_path = Path(str(cfg.pdf_parser.checkpoint))
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
 
     thread_id = _thread_id(input_file, output_file, start, end, split_pages)

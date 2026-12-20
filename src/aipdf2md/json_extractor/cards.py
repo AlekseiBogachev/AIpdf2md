@@ -6,7 +6,8 @@ series map (series code -> tool type, operation, standard, material,
 page range), the parameter-units legend and the workpiece-material
 conventions. Cards are built once per catalog by ``aipdf2md cards``
 (title + table-of-contents + legend pages, one structured-output LLM
-call) and written to ``<paths.extraction_dir>/<catalog>.card.json``,
+call) and written to
+``<json_extractor.output_dir>/<catalog>.card.json``,
 where they can be reviewed and hand-edited before the extraction run.
 The extraction pipeline reads existing cards and lazily builds missing
 ones with :func:`build_card` — this module is the single source of
@@ -352,17 +353,17 @@ def build_card(
     pages = find_card_pages(pages_dir)
     text = truncate_card_text(
         collect_card_text(pages_dir, pages),
-        int(cfg.extract.card_max_context_chars),
+        int(cfg.json_extractor.cards.max_context_chars),
     )
     prompt = f"{CARD_PROMPT}\n\nCatalog directory: {catalog}\n---\n{text}\n---"
     logger.debug("card prompt for %s:\n%s", catalog, prompt)
     llm = ChatOpenAI(
-        model=cfg.extract.model,
-        temperature=cfg.extract.temperature,
+        model=cfg.json_extractor.model,
+        temperature=cfg.json_extractor.temperature,
         base_url=cfg.provider.base_url,
-        max_tokens=cfg.extract.max_tokens,
-        timeout=cfg.extract.timeout,
-        max_retries=cfg.extract.max_retries,
+        max_tokens=cfg.json_extractor.max_tokens,
+        timeout=cfg.json_extractor.timeout,
+        max_retries=cfg.json_extractor.max_retries,
     ).with_structured_output(CatalogCard)
     card = llm.invoke(prompt)
     card.catalog = catalog
@@ -450,7 +451,7 @@ def run(
         backup_count=cfg.logging.backup_count,
     )
     catalogs = list_card_catalogs(
-        cfg.paths.processed_dir, cfg.paths.extraction_dir, catalog
+        cfg.json_extractor.input_dir, cfg.json_extractor.output_dir, catalog
     )
     lines = []
     with tqdm(

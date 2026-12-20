@@ -18,20 +18,8 @@ class ProviderConfig:
 
 
 @dataclass
-class PathsConfig:
-    """Data and checkpoint locations."""
-
-    raw_dir: str = "./data/raw"
-    processed_dir: str = "./data/processed"
-    checkpoint: str = "data/interim/checkpoints.sqlite"
-    repair_backup_dir: str = "data/interim/repair_backup"
-    extraction_dir: str = "./data/processed/extraction"
-    extraction_checkpoint: str = "data/interim/extraction.sqlite"
-
-
-@dataclass
 class JudgeConfig:
-    """Quality-judge LLM settings (the only LLM in the pipeline)."""
+    """Quality-judge LLM settings (conversion and repair verdicts)."""
 
     model: str = MISSING
     temperature: float = 0.0
@@ -43,7 +31,7 @@ class JudgeConfig:
 
 @dataclass
 class VlmConfig:
-    """Vision-language fallback transcription settings."""
+    """Vision-language transcription settings (fallback and repair)."""
 
     model: str = MISSING
     temperature: float = 0.0
@@ -60,24 +48,81 @@ class OcrConfig:
 
 
 @dataclass
-class RepairConfig:
-    """Broken-page repair pass settings."""
+class HeuristicsConfig:
+    """Suspicion thresholds of the repair detector.
 
-    confirm_with_llm: bool = True
+    Defaults match the behavior the current corpus was validated with.
+    """
+
+    collapsed_min_cell_len: int = 500
+    min_digit_density: float = 0.05
+    code_dash_rate_min: float = 0.5
+    page_keyword_hits_min: int = 2
+    toc_bullet_lines_min: int = 3
+    scramble_multi_number_cells_min: int = 2
+    scramble_bare_number_lines_min: int = 3
+    multi_value_rows_min: int = 2
+    sparse_empty_rate: float = 0.3
 
 
 @dataclass
-class ExtractConfig:
-    """JSON extraction stage settings."""
+class RepairConfig:
+    """Broken-page repair pass settings."""
 
-    model: str = MISSING
-    temperature: float = 0.0
-    max_tokens: int = 16384
-    timeout: float = 120.0
-    max_retries: int = 0
+    backup_dir: str = "data/interim/repair_backup"
+    confirm_with_llm: bool = True
+    heuristics: HeuristicsConfig = field(default_factory=HeuristicsConfig)
+
+
+@dataclass
+class PdfParserConfig:
+    """PDF -> Markdown stage.
+
+    Consumed by ``aipdf2md convert`` and ``aipdf2md repair``.
+    """
+
+    input_dir: str = "./data/raw"
+    output_dir: str = "./data/processed"
+    checkpoint: str = "data/interim/checkpoints.sqlite"
+    judge: JudgeConfig = field(default_factory=JudgeConfig)
+    vlm: VlmConfig = field(default_factory=VlmConfig)
+    ocr: OcrConfig = field(default_factory=OcrConfig)
+    repair: RepairConfig = field(default_factory=RepairConfig)
+
+
+@dataclass
+class CardsConfig:
+    """Catalog-card building settings."""
+
+    max_context_chars: int = 60000
+
+
+@dataclass
+class ExtractParamsConfig:
+    """Per-table extraction settings (chunking and page context)."""
+
     max_rows_per_call: int = 60
     max_context_chars: int = 12000
-    card_max_context_chars: int = 60000
+
+
+@dataclass
+class JsonExtractorConfig:
+    """Markdown -> JSON stage.
+
+    Consumed by ``aipdf2md cards``, ``aipdf2md extract``, and
+    ``aipdf2md validate``.
+    """
+
+    input_dir: str = "./data/processed"
+    output_dir: str = "./data/processed/extraction"
+    checkpoint: str = "data/interim/extraction.sqlite"
+    model: str = MISSING
+    temperature: float = 0.0
+    max_tokens: int = 32768
+    timeout: float = 120.0
+    max_retries: int = 0
+    cards: CardsConfig = field(default_factory=CardsConfig)
+    extract: ExtractParamsConfig = field(default_factory=ExtractParamsConfig)
 
 
 @dataclass
@@ -95,12 +140,10 @@ class Config:
     """Root configuration schema for ``config.yaml``."""
 
     provider: ProviderConfig = field(default_factory=ProviderConfig)
-    paths: PathsConfig = field(default_factory=PathsConfig)
-    judge: JudgeConfig = field(default_factory=JudgeConfig)
-    vlm: VlmConfig = field(default_factory=VlmConfig)
-    ocr: OcrConfig = field(default_factory=OcrConfig)
-    repair: RepairConfig = field(default_factory=RepairConfig)
-    extract: ExtractConfig = field(default_factory=ExtractConfig)
+    pdf_parser: PdfParserConfig = field(default_factory=PdfParserConfig)
+    json_extractor: JsonExtractorConfig = field(
+        default_factory=JsonExtractorConfig
+    )
     logging: LoggingConfig = field(default_factory=LoggingConfig)
 
 
@@ -115,7 +158,7 @@ def load_env(env_path: str | Path | None = None) -> Path | None:
 
     Parameters
     ----------
-    env_path : str | Path | None, optional
+    env_path : str | Path, optional
         Explicit path to the .env file. Defaults to ``./.env``.
 
     Returns
@@ -144,7 +187,7 @@ def load_config(config_path: str | Path | None = None) -> DictConfig:
 
     Parameters
     ----------
-    config_path : str | Path | None, optional
+    config_path : str | Path, optional
         Explicit path to the config file. Defaults to ``./config.yaml``.
 
     Returns
@@ -157,8 +200,8 @@ def load_config(config_path: str | Path | None = None) -> DictConfig:
     FileNotFoundError
         If the configuration file does not exist at the given path.
     ValueError
-        If a mandatory key (``judge.model``, ``vlm.model``,
-        ``extract.model``) is missing.
+        If a mandatory key (``pdf_parser.judge.model``,
+        ``pdf_parser.vlm.model``, ``json_extractor.model``) is missing.
     omegaconf.errors.ConfigKeyError
         If the YAML contains a key that is not in the schema.
     """
@@ -172,9 +215,9 @@ def load_config(config_path: str | Path | None = None) -> DictConfig:
     missing = [
         dotted
         for dotted, section in (
-            ("judge.model", cfg.judge),
-            ("vlm.model", cfg.vlm),
-            ("extract.model", cfg.extract),
+            ("pdf_parser.judge.model", cfg.pdf_parser.judge),
+            ("pdf_parser.vlm.model", cfg.pdf_parser.vlm),
+            ("json_extractor.model", cfg.json_extractor),
         )
         if OmegaConf.is_missing(section, "model")
     ]

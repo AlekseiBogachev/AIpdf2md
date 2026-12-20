@@ -6,8 +6,8 @@ heuristics of :mod:`aipdf2md.pdf_parser.mdtables`, optionally confirmed
 by an LLM, re-transcribed from the source PDF with the VLM, and
 overwritten in place only when the new transcription is structurally
 better. Overwritten originals are backed up under
-``paths.repair_backup_dir``. The pass is a LangGraph ``StateGraph``
-checkpointed with ``SqliteSaver`` into ``paths.checkpoint`` (thread ids
+``pdf_parser.repair.backup_dir``. The pass is a LangGraph ``StateGraph``
+checkpointed with ``SqliteSaver`` into ``pdf_parser.checkpoint`` (thread ids
 carry the ``repair-`` prefix), resumable with ``--resume``.
 """
 
@@ -22,11 +22,11 @@ from typing import TypedDict
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel, Field
 from tqdm import tqdm
 
-from aipdf2md.config import load_config, load_env
+from aipdf2md.config import HeuristicsConfig, load_config, load_env
 from aipdf2md.log import setup_logging
 from aipdf2md.pdf_parser.mdtables import analyze_page
 from aipdf2md.pdf_parser.pipeline import truncate_excerpt
@@ -248,13 +248,19 @@ def list_catalogs(
     return queue
 
 
-def detect_candidates(pages_dir: str) -> list[dict]:
+def detect_candidates(
+    pages_dir: str,
+    thresholds: HeuristicsConfig | None = None,
+) -> list[dict]:
     """Flag the suspicious pages of one catalog.
 
     Parameters
     ----------
     pages_dir : str
         Directory with ``page_<NNN>.md`` files.
+    thresholds : HeuristicsConfig | None, optional
+        Suspicion thresholds of the detector; defaults to the
+        ``mdtables`` module constants.
 
     Returns
     -------
@@ -267,7 +273,9 @@ def detect_candidates(pages_dir: str) -> list[dict]:
         match = _PAGE_FILE_RE.search(page_file.name)
         if match is None:
             continue
-        triggers = analyze_page(page_file.read_text(encoding="utf-8"))
+        triggers = analyze_page(
+            page_file.read_text(encoding="utf-8"), thresholds
+        )
         if triggers:
             candidates.append(
                 {
@@ -326,12 +334,12 @@ def _make_structured_llm(cfg: DictConfig, schema: type[BaseModel]):
         The structured-output runnable.
     """
     return ChatOpenAI(
-        model=cfg.judge.model,
-        temperature=cfg.judge.temperature,
+        model=cfg.pdf_parser.judge.model,
+        temperature=cfg.pdf_parser.judge.temperature,
         base_url=cfg.provider.base_url,
-        max_tokens=cfg.judge.max_tokens,
-        timeout=cfg.judge.timeout,
-        max_retries=cfg.judge.max_retries,
+        max_tokens=cfg.pdf_parser.judge.max_tokens,
+        timeout=cfg.pdf_parser.judge.timeout,
+        max_retries=cfg.pdf_parser.judge.max_retries,
     ).with_structured_output(schema)
 
 
@@ -357,7 +365,7 @@ def confirm_broken(
         The verdict; on any LLM failure the page counts as unconfirmed
         (left for a future run).
     """
-    excerpt = truncate_excerpt(page_text, int(cfg.judge.max_chars))
+    excerpt = truncate_excerpt(page_text, int(cfg.pdf_parser.judge.max_chars))
     prompt = (
         f"{CONFIRM_PROMPT}\n\nHeuristic signals: {', '.join(triggers)}\n"
         f"---\n{excerpt}\n---"
@@ -391,7 +399,7 @@ def judge_repair(
     AcceptVerdict
         The verdict; on any LLM failure the old version is kept.
     """
-    max_chars = int(cfg.judge.max_chars)
+    max_chars = int(cfg.pdf_parser.judge.max_chars)
     prompt = (
         f"{REPAIR_JUDGE_PROMPT}\n\nOLD page:\n---\n"
         f"{truncate_excerpt(old_text, max_chars)}\n---\n\nNEW page:\n---\n"
@@ -498,15 +506,15 @@ def _node_init_queue(state: RepairState) -> dict:
     """
     cfg = _cfg()
     catalogs = list_catalogs(
-        str(cfg.paths.processed_dir),
-        str(cfg.paths.raw_dir),
+        str(cfg.pdf_parser.output_dir),
+        str(cfg.pdf_parser.input_dir),
         state["catalog_filter"],
     )
     if not catalogs:
         return {
             "catalogs": [],
             "error": "no catalogs matched "
-            f"{state['catalog_filter'] or cfg.paths.processed_dir}",
+            f"{state['catalog_filter'] or cfg.pdf_parser.output_dir}",
         }
     return {"catalogs": catalogs, "catalog_idx": 0}
 
@@ -524,6 +532,7 @@ def _node_detect(state: RepairState) -> dict:
     dict
         The ``candidates`` list and updated ``outcomes``.
     """
+    cfg = _cfg()
     catalog = state["catalogs"][state["catalog_idx"]]
     outcomes = list(state["outcomes"])
     if state["manual_pages"]:
@@ -544,7 +553,10 @@ def _node_detect(state: RepairState) -> dict:
             candidates = []
         return {"candidates": candidates, "page_idx": 0, "outcomes": outcomes}
     _narrate(f"Detecting broken pages in {catalog['name']}...")
-    candidates = detect_candidates(catalog["pages_dir"])
+    candidates = detect_candidates(
+        catalog["pages_dir"],
+        OmegaConf.to_object(cfg.pdf_parser.repair.heuristics),
+    )
     if not candidates:
         outcomes.append(f"- `{catalog['name']}` — no suspicious pages")
     elif state["detect_only"]:
@@ -594,7 +606,7 @@ def _node_confirm(state: RepairState) -> dict:
         # a structural certainty (a single digit-dense giant cell), and
         # an LLM verdict on a truncated excerpt only adds false alarms.
         return {"confirmed": True, "old_text": old_text}
-    if not cfg.repair.confirm_with_llm:
+    if not cfg.pdf_parser.repair.confirm_with_llm:
         return {"confirmed": True, "old_text": old_text}
     verdict = confirm_broken(old_text, candidate["triggers"], cfg)
     if verdict.broken:
@@ -676,7 +688,7 @@ def _node_replace(state: RepairState) -> dict:
     if state["accepted"]:
         backup_page(
             candidate["page_file"],
-            str(cfg.paths.repair_backup_dir),
+            str(cfg.pdf_parser.repair.backup_dir),
             state["backup_stamp"],
         )
         rewrite_page(candidate["page_file"], state["new_text"])
@@ -894,7 +906,7 @@ def run(
     catalog : str | None, optional
         Restrict the run to one catalog name (with or without the
         ``_pages`` suffix). None processes every catalog under
-        ``paths.processed_dir``.
+        ``pdf_parser.output_dir``.
     detect_only : bool, optional
         Stop after detection: no confirm/VLM calls, nothing is
         overwritten. The candidate list goes to the report and the log.
@@ -920,7 +932,7 @@ def run(
         max_bytes=cfg.logging.max_bytes,
         backup_count=cfg.logging.backup_count,
     )
-    checkpoint_path = Path(str(cfg.paths.checkpoint))
+    checkpoint_path = Path(str(cfg.pdf_parser.checkpoint))
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
 
     global _BARS

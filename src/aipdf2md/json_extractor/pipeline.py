@@ -4,12 +4,12 @@ One record per tooling position is extracted from the converted
 catalog pages: deterministic code (``mdtables``) parses the pipe
 tables, the LLM only adds semantics (table classification and column/row
 mapping, structured output per table chunk). Results stream into
-``<paths.extraction_dir>/<catalog>.jsonl`` with idempotent per-page
+``<json_extractor.output_dir>/<catalog>.jsonl`` with idempotent per-page
 block writes; failed LLM calls land in ``<catalog>.failures.jsonl``
 (``--retry-failed`` reprocesses exactly those pages); a per-page audit
 trail goes to ``<catalog>.pages.jsonl`` for the coverage cross-check of
 ``aipdf2md validate``. The graph is checkpointed with ``SqliteSaver``
-into ``paths.extraction_checkpoint`` (thread ids carry the ``extract-``
+into ``json_extractor.checkpoint`` (thread ids carry the ``extract-``
 prefix), resumable with ``--resume``.
 """
 
@@ -834,12 +834,12 @@ def extract_chunk(prompt: str, cfg: DictConfig) -> TableExtraction:
         The extraction.
     """
     llm = ChatOpenAI(
-        model=cfg.extract.model,
-        temperature=cfg.extract.temperature,
+        model=cfg.json_extractor.model,
+        temperature=cfg.json_extractor.temperature,
         base_url=cfg.provider.base_url,
-        max_tokens=cfg.extract.max_tokens,
-        timeout=cfg.extract.timeout,
-        max_retries=cfg.extract.max_retries,
+        max_tokens=cfg.json_extractor.max_tokens,
+        timeout=cfg.json_extractor.timeout,
+        max_retries=cfg.json_extractor.max_retries,
     ).with_structured_output(TableExtraction)
     return llm.invoke(prompt)
 
@@ -913,15 +913,15 @@ def _node_init_queue(state: ExtractState) -> dict:
     """
     cfg = _cfg()
     catalogs = list_catalogs(
-        cfg.paths.processed_dir,
-        cfg.paths.extraction_dir,
+        cfg.json_extractor.input_dir,
+        cfg.json_extractor.output_dir,
         state["catalog_filter"],
     )
     if not catalogs:
         return {
             "catalogs": [],
             "error": "no catalogs matched "
-            f"{state['catalog_filter'] or cfg.paths.processed_dir}",
+            f"{state['catalog_filter'] or cfg.json_extractor.input_dir}",
         }
     return {"catalogs": catalogs, "catalog_idx": 0}
 
@@ -1007,11 +1007,14 @@ def _node_scan(state: ExtractState) -> dict:
     page_text = page_file.read_text(encoding="utf-8")
     card = CatalogCard.model_validate(state["card"])
     return {
-        "blocks": build_chunks(page_text, int(cfg.extract.max_rows_per_call)),
+        "blocks": build_chunks(
+            page_text, int(cfg.json_extractor.extract.max_rows_per_call)
+        ),
         "block_idx": 0,
         "extraction": None,
         "page_context": truncate_excerpt(
-            strip_tables(page_text), int(cfg.extract.max_context_chars)
+            strip_tables(page_text),
+            int(cfg.json_extractor.extract.max_context_chars),
         ),
         "page_series": match_series(card, page_text),
         "page_records": [],
@@ -1053,7 +1056,7 @@ def _node_extract(state: ExtractState) -> dict:
             page=page,
             page_file_name=page_file.name,
             slice_json=slice_json,
-            max_chars=int(cfg.extract.max_context_chars),
+            max_chars=int(cfg.json_extractor.extract.max_context_chars),
         )
     else:
         prompt = build_table_prompt(
@@ -1441,7 +1444,7 @@ def run(
         max_bytes=cfg.logging.max_bytes,
         backup_count=cfg.logging.backup_count,
     )
-    checkpoint_path = Path(str(cfg.paths.extraction_checkpoint))
+    checkpoint_path = Path(str(cfg.json_extractor.checkpoint))
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
 
     thread_id = _thread_id(catalog, limit, retry_failed)

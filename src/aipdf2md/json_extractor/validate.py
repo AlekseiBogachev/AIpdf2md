@@ -194,7 +194,7 @@ def run(
         backup_count=cfg.logging.backup_count,
     )
     catalogs = list_catalogs(
-        cfg.paths.processed_dir, cfg.paths.extraction_dir, catalog
+        cfg.json_extractor.input_dir, cfg.json_extractor.output_dir, catalog
     )
     lines: list[str] = []
     hard_total = 0

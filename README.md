@@ -111,7 +111,7 @@ reused as a building block of a larger multi-agent system.
 
 The pipeline state (file queue, current file/page, per-page methods) is
 checkpointed **between graph nodes** into the SQLite database configured
-by `paths.checkpoint` in `config.yaml` (default
+by `pdf_parser.checkpoint` in `config.yaml` (default
 `data/interim/checkpoints.sqlite`; package `langgraph-checkpoint-sqlite`).
 Every command line maps to a deterministic **thread id** — think of it as
 a save-slot name: repeating the same command targets the same slot
@@ -142,8 +142,8 @@ with SqliteSaver.from_conn_string("data/interim/checkpoints.sqlite") as cp:
 ```
 
 Note: the checkpoint DB is a single-writer sqlite file — run one
-`aipdf2md` process per `paths.checkpoint` at a time. Old threads accumulate
-in the DB; deleting the file (or pointing `paths.checkpoint` elsewhere)
+`aipdf2md` process per `pdf_parser.checkpoint` at a time. Old threads accumulate
+in the DB; deleting the file (or pointing `pdf_parser.checkpoint` elsewhere)
 resets all runs.
 
 ## Why LangGraph
@@ -171,8 +171,8 @@ resets all runs.
 | `inspect_pdf` | Checks that the PDF exists and returns its page count (pypdfium2). |
 | `parse_page_docling` | Parses one page with docling into Markdown, with or without OCR. |
 | `vlm_transcribe_page` | Rasterizes a page (pypdfium2) and transcribes it with a VLM via an OpenAI-compatible provider. |
-| `make_output_path` | Builds the default output path under `paths.processed_dir`. |
-| `make_pages_dir` | Builds the default per-page output directory under `paths.processed_dir` for `--split-pages` batch mode. |
+| `make_output_path` | Builds the default output path under `pdf_parser.output_dir`. |
+| `make_pages_dir` | Builds the default per-page output directory under `pdf_parser.output_dir` for `--split-pages` batch mode. |
 | `make_page_path` | Builds the zero-padded `page_<NNN>.md` file path for one page in `--split-pages` mode. |
 | `save_markdown` | Writes or appends Markdown to a file. |
 
@@ -227,16 +227,16 @@ verified by the judge LLM (`{broken, reason}`) before any VLM call is
 spent — except `collapsed_table`, which is a structural certainty (a
 single digit-dense giant cell) and skips confirmation (an LLM verdict
 on a truncated excerpt only adds false alarms there). Disable the
-confirm step entirely with `repair.confirm_with_llm: false`.
+confirm step entirely with `pdf_parser.repair.confirm_with_llm: false`.
 
 **Accept.** A confirmed page is re-transcribed with the strengthened
 VLM prompt, and a strict judge compares old vs new: the page file is
 overwritten **only when the new version is structurally better**
 (proper Markdown tables, complete order codes, no lost content).
 Overwritten originals are backed up to
-`<paths.repair_backup_dir>/<timestamp>/<catalog>/page_NNN.md`.
+`<pdf_parser.repair.backup_dir>/<timestamp>/<catalog>/page_NNN.md`.
 
-The pass is checkpointed into `paths.checkpoint` (thread ids carry the
+The pass is checkpointed into `pdf_parser.checkpoint` (thread ids carry the
 `repair-` prefix) and resumes with `--resume`, like the conversion. A
 tqdm progress bar (catalogs + candidate pages) and status narration
 show the run's decisions live. Start with a dry run — the candidate
@@ -257,9 +257,9 @@ Extraction needs facts a product page never repeats: the manufacturer,
 the marketing series map (series code → tool type, operation, standard,
 material, page range), the parameter-units legend, the
 workpiece-material conventions. These are summarized once per catalog
-into a **catalog card** (`<paths.extraction_dir>/<catalog>.card.json`),
+into a **catalog card** (`<json_extractor.output_dir>/<catalog>.card.json`),
 built from the title, table-of-contents and legend pages with a single
-structured-output LLM call (`extract.model`). Cards are a cheap,
+structured-output LLM call (`json_extractor.model`). Cards are a cheap,
 human-reviewable quality gate before the expensive extraction run —
 open one and fix it by hand if the manufacturer or a series is wrong.
 
@@ -307,11 +307,11 @@ uv run aipdf2md cards --force            # rebuild all cards from scratch
 
 The extraction stage turns the converted catalogs into structured
 records — one record per tooling position (per table row with an order
-code), written as JSONL to `<paths.extraction_dir>/<catalog>.jsonl`.
+code), written as JSONL to `<json_extractor.output_dir>/<catalog>.jsonl`.
 Deterministic code parses the Markdown pipe tables and the page
-context; the LLM (`extract.model`) only adds semantics — one
+context; the LLM (`json_extractor.model`) only adds semantics — one
 structured-output call per table (chunked into row ranges of
-`extract.max_rows_per_call` with the header repeated):
+`json_extractor.extract.max_rows_per_call` with the header repeated):
 
 ```mermaid
 flowchart TD
@@ -379,7 +379,7 @@ the run — the chunk lands in `<catalog>.failures.jsonl` and is
 reprocessed with `--retry-failed`. Every page is also audited in
 `<catalog>.pages.jsonl` (table kinds, record counts) for the coverage
 cross-check of `aipdf2md validate`. The graph is checkpointed into
-`paths.extraction_checkpoint` (thread ids carry the `extract-` prefix);
+`json_extractor.checkpoint` (thread ids carry the `extract-` prefix);
 `--resume` repeats the same command. A tqdm progress bar (catalogs +
 pages) and status narration show the run live. Start with a pilot:
 
@@ -394,8 +394,10 @@ uv run aipdf2md extract --resume             # continue an interrupted run
 ## Validating JSONL
 
 `aipdf2md validate` gates the extraction output before any downstream
-consumer (a DB loader can simply call it first). Per catalog it checks
-`<catalog>.jsonl`:
+consumer (a DB loader can simply call it first). The command has no own
+config keys: it reads `json_extractor.input_dir` (the page directories
+for the coverage re-scan) and `json_extractor.output_dir` (the JSONL
+files). Per catalog it checks `<catalog>.jsonl`:
 
 - **per line**: parses and validates against the `ToolRecord` schema;
 - **cross-record**: duplicate `id`s, empty `article`s, `tool` records
@@ -464,86 +466,88 @@ Both the judge LLM and the VLM use this endpoint.
 provider:
   base_url: https://openrouter.ai/api/v1
 
-paths:
-  raw_dir: ./data/raw           # input PDFs for batch mode
-  processed_dir: ./data/processed  # default output directory
+pdf_parser:                  # PDF -> Markdown stage: `aipdf2md convert` and
+                             # `aipdf2md repair` (repair also consumes this
+                             # group's judge/vlm/input_dir/output_dir/checkpoint)
+  input_dir: ./data/raw      # source PDFs (batch convert + repair source)
+  output_dir: ./data/processed
   checkpoint: data/interim/checkpoints.sqlite
-                                # SQLite DB with LangGraph run checkpoints
-                                # (see "Checkpoints & resume")
-  repair_backup_dir: data/interim/repair_backup
-                                # originals of pages overwritten by repair
-                                # (see "Repairing broken pages")
 
-judge:                   # quality-judge LLM (conversion triage verdicts
-                         # and the repair pass's confirm/accept verdicts)
-  model: google/gemini-3.5-flash-lite
-  temperature: 0.0
-  max_chars: 10000       # truncation limit for texts sent to the judge;
-                         # 0 disables truncation (the cut is marked
-                         # explicitly, the judge is told to ignore the marker)
-  max_tokens: 1024       # hard cap on the verdict generation — a runaway
-                         # response dies here instead of the model's ceiling
-  timeout: 120           # per-request timeout, seconds
-  max_retries: 0         # client-side retries (0 = fail fast and escalate)
+  judge:                     # quality-judge LLM (conversion triage verdicts
+                             # and the repair pass's confirm/accept verdicts)
+    model: google/gemini-3.5-flash-lite
+    temperature: 0.0
+    max_chars: 10000         # truncation limit for texts sent to the judge
+    max_tokens: 1024         # hard cap on the verdict generation
+    timeout: 120             # per-request timeout, seconds
+    max_retries: 0           # client-side retries (0 = fail fast)
 
-vlm:                     # the vision model used for the last-resort fallback
-  model: google/gemini-4-hydrogen
-  temperature: 0.0
-  max_tokens: 16384      # client-side cap on the response length (the
-                         # largest observed pages, ~25K chars, need roughly
-                         # 8-12K tokens); null = no cap — the model's own
-                         # output limit applies (runaway risk)
-  dpi: 200               # rasterization resolution for page images sent to the VLM
-  retries: 3             # total attempts per page on empty responses
-                         # (1 = no retries)
+  vlm:                       # vision model, last-resort page transcription
+    model: google/gemini-4-hydrogen
+    temperature: 0.0
+    max_tokens: 16384        # client-side cap on output tokens
+    dpi: 200                 # rasterization resolution for page images
+    retries: 3               # total attempts per page (1 = no retries)
 
-ocr:
-  dpi: 300               # rasterization resolution used by docling OCR
+  ocr:
+    dpi: 300                 # rasterization resolution used by docling OCR
 
-repair:                  # the broken-page repair pass (see "Repairing
-                         # broken pages")
-  confirm_with_llm: true # LLM-confirms heuristic candidates before
-                         # spending VLM calls on them
+  repair:                    # the broken-page repair pass
+    backup_dir: data/interim/repair_backup
+    confirm_with_llm: true   # LLM-confirms heuristic candidates before
+                             # spending VLM calls on them
+    heuristics:              # suspicion thresholds of the repair detector
+      collapsed_min_cell_len: 500
+      min_digit_density: 0.05
+      code_dash_rate_min: 0.5
+      page_keyword_hits_min: 2
+      toc_bullet_lines_min: 3
+      scramble_multi_number_cells_min: 2
+      scramble_bare_number_lines_min: 3
+      multi_value_rows_min: 2
+      sparse_empty_rate: 0.3
 
-extract:                 # the JSON extraction stage (see "Catalog cards")
+json_extractor:              # Markdown -> JSON stage: `aipdf2md cards`,
+                             # `aipdf2md extract`, `aipdf2md validate`
+  input_dir: ./data/processed
+  output_dir: ./data/processed/extraction
+  checkpoint: data/interim/extraction.sqlite
+
   model: qwen/qwen3-235b-a22b-2507
   temperature: 0.0
-  max_tokens: 32768      # cap on a single card/table response; reasoning
-                         # models may burn 16K on thinking before emitting
-  timeout: 120           # per-request timeout, seconds
-  max_retries: 0         # client-side retries (0 = fail fast; failed
-                         # tables are reprocessed with --retry-failed)
-  max_rows_per_call: 60  # long tables are extracted in row ranges of
-                         # this size, header repeated
-  max_context_chars: 12000
-                         # truncation limit for page/catalog context
-  card_max_context_chars: 60000
-                         # budget for the card-building prompt; when
-                         # exceeded, every picked page is truncated to
-                         # its fair share (head+tail), never the middle
-                         # pages wholesale
+  max_tokens: 32768          # cap on a single card/table response
+  timeout: 120               # per-request timeout, seconds
+  max_retries: 0             # client-side retries (0 = fail fast)
+
+  cards:                     # catalog-card building (aipdf2md cards)
+    max_context_chars: 60000 # budget for the card-building prompt
+
+  extract:                   # per-table extraction (aipdf2md extract)
+    max_rows_per_call: 60    # long tables are extracted in row ranges
+    max_context_chars: 12000 # truncation limit for page context
 
 logging:
-  level: INFO            # log level for the log file
-  dir: logs              # directory for timestamped log files
-  max_bytes: 10485760    # log file rotation threshold, bytes (10 MiB)
-  backup_count: 5        # number of rotated log files to keep
+  level: INFO                # log level for the log file
+  dir: logs                  # directory for timestamped log files
+  max_bytes: 10485760        # log file rotation threshold, bytes (10 MiB)
+  backup_count: 5            # number of rotated log files to keep
 ```
 
 The keys are validated against a schema when the file is loaded: an
-unknown key (e.g. a typo) fails at startup, and the two keys without
-defaults — `judge.model` and `vlm.model` — are reported as missing. Every
-other key may be omitted and takes the default shown above.
+unknown key (e.g. a typo) fails at startup, and the three keys without
+defaults — `pdf_parser.judge.model`, `pdf_parser.vlm.model`, and
+`json_extractor.model` — are reported as missing. Every other key may be
+omitted and takes the default shown above.
 
 **A note on VLM empty responses.** Reasoning-style models may spend the
 whole `max_tokens` budget on hidden reasoning and return *empty* content;
 providers can also return empty responses on cold starts or mid-stream
 failures (see, for example, the [OpenRouter error docs](https://openrouter.ai/docs/api_reference/errors-and-debugging)).
-The pipeline retries an empty VLM response (`vlm.retries` attempts in
+The pipeline retries an empty VLM response (`pdf_parser.vlm.retries` attempts in
 total) and then marks the page
 `failed` (an `*ERROR: ...*` placeholder is written, the run continues).
 Each VLM call logs its `finish_reason` — if you see empty responses with
-`finish_reason=length`, increase `vlm.max_tokens` or switch `vlm.model`
+`finish_reason=length`, increase `pdf_parser.vlm.max_tokens` or switch `pdf_parser.vlm.model`
 to a non-reasoning vision model. A page that fails every method lands in
 the report's "Failed pages" list and can be re-converted later with a
 single-file run over just those pages.
@@ -552,9 +556,9 @@ single-file run over just those pages.
 output token limit (`finish_reason=length`), the truncated Markdown is
 kept as-is — the page is *not* marked failed — but a `WARNING:` is
 printed to the console and written to the log, so treat such pages as
-incomplete. If the configured `vlm.max_tokens` is too small for a page,
+incomplete. If the configured `pdf_parser.vlm.max_tokens` is too small for a page,
 raise it (or set it to `null` so the model's own output limit applies) or
-switch `vlm.model` to a vision model with a larger output limit, then
+switch `pdf_parser.vlm.model` to a vision model with a larger output limit, then
 re-run the affected files.
 
 ### Logging
@@ -573,8 +577,8 @@ statistics file `logs/conversion_stats.csv`:
 | Column | Content |
 |---|---|
 | `file` | Name of the processed PDF file. |
-| `llm_model` | Judge LLM from `config.yaml` (`judge.model`). |
-| `vlm_model` | VLM from `config.yaml` (`vlm.model`). |
+| `llm_model` | Judge LLM from `config.yaml` (`pdf_parser.judge.model`). |
+| `vlm_model` | VLM from `config.yaml` (`pdf_parser.vlm.model`). |
 | `page` | Absolute 1-based page number. |
 | `method` | Method the page finished with: `parsing` (docling), `ocr` (docling+OCR), `vlm`, or `failed` (no method produced an acceptable result). |
 | `finished_at` | Page completion timestamp, same format as the log (`2026-12-13 01:34:53,181`). |
@@ -594,7 +598,7 @@ plain `aipdf2md` was used before).
 
 | Scenario | Command |
 |---|---|
-| Batch: every PDF in `paths.raw_dir` | `uv run aipdf2md convert` |
+| Batch: every PDF in `pdf_parser.input_dir` | `uv run aipdf2md convert` |
 | **Resume** batch after a crash | `uv run aipdf2md convert --resume` |
 | Single file (`-o` required with `-i`) | `uv run aipdf2md convert -i data/raw/catalog.pdf -o out/catalog.md` |
 | Single file, page range | `uv run aipdf2md convert -i data/raw/catalog.pdf -o out/pages.md -s 3 -e 5` |
@@ -608,14 +612,14 @@ plain `aipdf2md` was used before).
 | Alternative config file | `uv run aipdf2md convert -c configs/experiment.yaml` |
 | LangSmith tracing | `LANGSMITH_TRACING=true LANGSMITH_API_KEY=... uv run aipdf2md convert` |
 
-Batch mode details: results go to `paths.processed_dir`; two progress bars
+Batch mode details: results go to `pdf_parser.output_dir`; two progress bars
 (file queue + pages of the current file); files failing inspection are
 skipped with a warning. `--start`/`--end` are 1-based and inclusive; each
 may be used independently. Without `-i`, the `-o`, `-s` and `-e` options
 are ignored (a warning is printed); `--split-pages` applies to every file
 in the queue.
 
-Default output naming in `paths.processed_dir`:
+Default output naming in `pdf_parser.output_dir`:
 
 - whole document → `<name>.md`
 - page range → `<name>_pages_<S>-<E>.md`
@@ -624,7 +628,7 @@ Default output naming in `paths.processed_dir`:
 With `--split-pages`, each converted page is written to its own file
 instead: `-o` names the pages directory in single-file mode (e.g.
 `out/catalog_pages/page_005.md`), and batch mode uses
-`<paths.processed_dir>/<name>_pages/page_<NNN>.md`. Page numbers are
+`<pdf_parser.output_dir>/<name>_pages/page_<NNN>.md`. Page numbers are
 absolute (page 50 of the document is always `page_050.md`) and zero-padded
 to the width of the document's page count, so the files sort naturally.
 Each page file starts with the same `## Page N` heading as the combined

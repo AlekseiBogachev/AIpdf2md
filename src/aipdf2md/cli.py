@@ -25,7 +25,7 @@ def cli() -> None:
     type=click.Path(exists=False, path_type=Path),
     default=None,
     help="Single PDF file to convert. Omit to batch-convert every PDF in "
-    "the configured paths.raw_dir.",
+    "the configured pdf_parser.input_dir.",
 )
 @click.option(
     "--output-file",
@@ -56,7 +56,7 @@ def cli() -> None:
     help="Write each converted page to its own Markdown file instead of "
     "one combined file. With --input-file, --output-file names the pages "
     "directory; in batch mode pages go to "
-    "<paths.processed_dir>/<name>_pages/.",
+    "<pdf_parser.output_dir>/<name>_pages/.",
 )
 @click.option(
     "--config-path",
@@ -118,7 +118,9 @@ def convert(
     "catalog",
     default=None,
     help="Restrict the run to one catalog name (with or without the "
-    "'_pages' suffix). Default: every catalog under paths.processed_dir.",
+    "'_pages' suffix). Default: every catalog under "
+    "pdf_parser.output_dir (repair) or json_extractor.input_dir "
+    "(cards/extract/validate).",
 )
 @click.option(
     "--detect-only",
@@ -186,7 +188,9 @@ def repair(
     "catalog",
     default=None,
     help="Restrict the run to one catalog name (with or without the "
-    "'_pages' suffix). Default: every catalog under paths.processed_dir.",
+    "'_pages' suffix). Default: every catalog under "
+    "pdf_parser.output_dir (repair) or json_extractor.input_dir "
+    "(cards/extract/validate).",
 )
 @click.option(
     "--force",
@@ -218,7 +222,9 @@ def cards(catalog: str | None, force: bool, config_path: Path | None) -> None:
     "catalog",
     default=None,
     help="Restrict the run to one catalog name (with or without the "
-    "'_pages' suffix). Default: every catalog under paths.processed_dir.",
+    "'_pages' suffix). Default: every catalog under "
+    "pdf_parser.output_dir (repair) or json_extractor.input_dir "
+    "(cards/extract/validate).",
 )
 @click.option(
     "--config-path",
@@ -246,7 +252,9 @@ def validate(catalog: str | None, config_path: Path | None) -> None:
     "catalog",
     default=None,
     help="Restrict the run to one catalog name (with or without the "
-    "'_pages' suffix). Default: every catalog under paths.processed_dir.",
+    "'_pages' suffix). Default: every catalog under "
+    "pdf_parser.output_dir (repair) or json_extractor.input_dir "
+    "(cards/extract/validate).",
 )
 @click.option(
     "--limit",
