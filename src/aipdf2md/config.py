@@ -77,6 +77,7 @@ class ExtractConfig:
     max_retries: int = 0
     max_rows_per_call: int = 60
     max_context_chars: int = 12000
+    card_max_context_chars: int = 60000
 
 
 @dataclass

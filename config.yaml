@@ -51,6 +51,11 @@ extract:                   # JSON extraction stage (aipdf2md cards/extract)
   max_rows_per_call: 60    # long tables are extracted in row ranges of
                            # this size, header repeated
   max_context_chars: 12000 # truncation limit for page/catalog context
+  card_max_context_chars: 60000
+                           # budget for the card-building prompt; when
+                           # exceeded, every picked page is truncated to
+                           # its fair share (head+tail), never the middle
+                           # pages wholesale
 
 logging:
   level: INFO              # log level for the log file

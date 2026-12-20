@@ -277,10 +277,14 @@ open one and fix it by hand if the manufacturer or a series is wrong.
 }
 ```
 
-The card pages are picked deterministically (first pages + pages with
-table-of-contents/legend markers, capped at 12). Existing cards are
-kept unless `--force` is given; the extraction pipeline lazily rebuilds
-missing cards with the same builder.
+The card pages are picked deterministically: the first 3 and last 4
+pages are always taken, then pages with table-of-contents/legend
+markers (heading stems like `обозначени`/`номенклатур` — matched in
+headings only, so product tables don't false-match — plus the phrase
+`обрабатываемых материалов` anywhere) in ascending order, capped at 12
+pages. Existing cards are kept unless `--force` is given; the
+extraction pipeline lazily rebuilds missing cards with the same
+builder.
 
 ```sh
 uv run aipdf2md cards                    # build every missing card
@@ -498,6 +502,11 @@ extract:                 # the JSON extraction stage (see "Catalog cards")
                          # this size, header repeated
   max_context_chars: 12000
                          # truncation limit for page/catalog context
+  card_max_context_chars: 60000
+                         # budget for the card-building prompt; when
+                         # exceeded, every picked page is truncated to
+                         # its fair share (head+tail), never the middle
+                         # pages wholesale
 
 logging:
   level: INFO            # log level for the log file

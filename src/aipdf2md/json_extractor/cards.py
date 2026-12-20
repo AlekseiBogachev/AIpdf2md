@@ -31,22 +31,30 @@ logger = logging.getLogger(__name__)
 
 _PAGE_FILE_RE = re.compile(r"page_(\d+)\.md$")
 
-#: Markers of table-of-contents / legend pages (case-insensitive).
-CARD_PAGE_MARKERS = (
-    "содержание",
-    "оглавление",
+#: Heading stems (case-insensitive) of table-of-contents / legend
+#: pages; a stem counts only inside a Markdown heading line, so product
+#: tables with an "Обозначение" column do not match.
+CARD_HEADING_MARKERS = (
+    "содержан",
+    "оглавлен",
     "contents",
     "номенклатур",
-    "условные обозначения",
-    "система обозначений",
-    "обрабатываемых материалов",
+    "обозначени",
+    "описание серий",
 )
+
+#: Free-text phrases of legend pages (matched anywhere in the page).
+CARD_TEXT_MARKERS = ("обрабатываемых материалов",)
 
 #: Cap on pages sent to the card-building call.
 CARD_MAX_PAGES = 12
 
 #: Title pages are always included (first N page numbers).
 CARD_TITLE_PAGES = 3
+
+#: Closing pages are always included (last N page numbers): legends
+#: and designation systems also live at the end of catalogs.
+CARD_TAIL_PAGES = 4
 
 
 def _narrate(message: str) -> None:
@@ -151,12 +159,39 @@ def _page_number(page_file: Path) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _is_card_page(text: str) -> bool:
+    """Check whether a page is a table-of-contents / legend candidate.
+
+    Heading stems count only inside Markdown heading lines; the
+    free-text phrase counts anywhere.
+
+    Parameters
+    ----------
+    text : str
+        The page text.
+
+    Returns
+    -------
+    bool
+        True when the page carries a card marker.
+    """
+    lowered = text.lower()
+    if any(marker in lowered for marker in CARD_TEXT_MARKERS):
+        return True
+    return any(
+        line.lstrip().startswith("#")
+        and any(marker in line.lower() for marker in CARD_HEADING_MARKERS)
+        for line in text.splitlines()
+    )
+
+
 def find_card_pages(pages_dir: str | Path) -> list[int]:
     """Pick the pages a catalog card is built from.
 
-    The first :data:`CARD_TITLE_PAGES` pages (title/about) plus every
-    page containing a table-of-contents or legend marker
-    (:data:`CARD_PAGE_MARKERS`), capped at :data:`CARD_MAX_PAGES`.
+    The first :data:`CARD_TITLE_PAGES` pages (title/about) and the last
+    :data:`CARD_TAIL_PAGES` pages (closing legends) are always taken;
+    pages with table-of-contents/legend markers are added in ascending
+    order until the :data:`CARD_MAX_PAGES` cap.
 
     Parameters
     ----------
@@ -168,21 +203,20 @@ def find_card_pages(pages_dir: str | Path) -> list[int]:
     list[int]
         Sorted unique page numbers.
     """
-    numbered = []
-    for page_file in Path(pages_dir).glob("page_*.md"):
-        number = _page_number(page_file)
-        if number is not None:
-            numbered.append((number, page_file))
-    numbered.sort()
+    numbered = sorted(
+        (number, page_file)
+        for page_file in Path(pages_dir).glob("page_*.md")
+        if (number := _page_number(page_file)) is not None
+    )
     picked = {number for number, _ in numbered[:CARD_TITLE_PAGES]}
+    picked.update(number for number, _ in numbered[-CARD_TAIL_PAGES:])
     for number, page_file in numbered:
-        if number in picked:
-            continue
-        text = page_file.read_text(encoding="utf-8").lower()
-        if any(marker in text for marker in CARD_PAGE_MARKERS):
-            picked.add(number)
         if len(picked) >= CARD_MAX_PAGES:
             break
+        if number in picked:
+            continue
+        if _is_card_page(page_file.read_text(encoding="utf-8")):
+            picked.add(number)
     return sorted(picked)
 
 
@@ -207,8 +241,8 @@ def page_file_for(pages_dir: str | Path, page: int) -> Path | None:
     return None
 
 
-def collect_card_text(pages_dir: str | Path, pages: list[int]) -> str:
-    """Read the picked pages into one text for the card prompt.
+def collect_card_text(pages_dir: str | Path, pages: list[int]) -> list[str]:
+    """Read the picked pages for the card prompt.
 
     Parameters
     ----------
@@ -219,15 +253,41 @@ def collect_card_text(pages_dir: str | Path, pages: list[int]) -> str:
 
     Returns
     -------
-    str
-        The concatenated page texts.
+    list[str]
+        The page texts, one entry per picked page.
     """
     parts = []
     for page in pages:
         page_file = page_file_for(pages_dir, page)
         if page_file is not None:
             parts.append(page_file.read_text(encoding="utf-8"))
-    return "\n\n".join(parts)
+    return parts
+
+
+def truncate_card_text(page_texts: list[str], max_chars: int) -> str:
+    """Bound the card prompt text, truncating every page fairly.
+
+    The pages joined with blank lines are returned unchanged when they
+    fit; otherwise each page is truncated to its fair share (head +
+    tail), so no page is dropped entirely the way a global head+tail
+    cut drops the middle pages.
+
+    Parameters
+    ----------
+    page_texts : list[str]
+        The picked page texts.
+    max_chars : int
+        Total character budget for the joined text.
+
+    Returns
+    -------
+    str
+        The (possibly truncated) joined prompt text.
+    """
+    if sum(len(text) for text in page_texts) <= max_chars:
+        return "\n\n".join(page_texts)
+    share = max(max_chars // len(page_texts), 200)
+    return "\n\n".join(truncate_excerpt(text, share) for text in page_texts)
 
 
 def build_card(
@@ -253,11 +313,11 @@ def build_card(
         code, not by the model).
     """
     pages = find_card_pages(pages_dir)
-    text = collect_card_text(pages_dir, pages)
-    excerpt = truncate_excerpt(text, int(cfg.extract.max_context_chars))
-    prompt = (
-        f"{CARD_PROMPT}\n\nCatalog directory: {catalog}\n---\n{excerpt}\n---"
+    text = truncate_card_text(
+        collect_card_text(pages_dir, pages),
+        int(cfg.extract.card_max_context_chars),
     )
+    prompt = f"{CARD_PROMPT}\n\nCatalog directory: {catalog}\n---\n{text}\n---"
     logger.debug("card prompt for %s:\n%s", catalog, prompt)
     llm = ChatOpenAI(
         model=cfg.extract.model,

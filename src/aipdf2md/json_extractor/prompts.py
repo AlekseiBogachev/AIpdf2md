@@ -30,7 +30,10 @@ them.
 - Leave a field null when the pages do not state it.
 
 The pages (Markdown, each starting with its `## Page N` heading) are \
-between the markers below.
+between the markers below. When a page was too long, its middle was \
+cut out and replaced with the marker \
+`<<< MIDDLE OF THE PAGE OMITTED FOR LENGTH >>>` — that is a deliberate \
+shortening, not a defect of the catalog.
 """
 
 EXTRACT_TABLE_PROMPT = """\

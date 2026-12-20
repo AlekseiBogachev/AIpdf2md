@@ -52,6 +52,9 @@ will feed a technologist's assistant agent. There are no tests and no CI yet.
 - The user may write in any language, but agents must ALWAYS think/reason in English.
 - Every data manipulation is a separate named function (within reason);
   graph nodes stay thin and may call several such functions in a row.
+- Tests and pilot runs always run on a couple of pilot documents;
+  processing of ALL catalogs (full cards/repair/extract batches) is
+  started by the user only.
 - Docstrings use NumPy style (also enforced by ruff `D` rules).
 - Docstrings and all Markdown documentation are always written in English.
 - After ANY change to code or configuration files, ALWAYS update the
