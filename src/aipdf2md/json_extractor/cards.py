@@ -453,22 +453,30 @@ def run(
         cfg.paths.processed_dir, cfg.paths.extraction_dir, catalog
     )
     lines = []
-    for entry in catalogs:
-        name = entry["name"]
-        path = Path(entry["card_path"])
-        if path.exists() and not force:
-            _narrate(f"{name} — card exists, skipped")
-            lines.append(f"- `{name}` — card exists, skipped")
-            continue
-        _narrate(f"{name} — building the card...")
-        try:
-            card = build_card(name, entry["pages_dir"], cfg)
-        except Exception as exc:  # noqa: BLE001 - report and continue
-            _warn(f"{name} — card build failed: {exc}")
-            lines.append(f"- `{name}` — card build FAILED ({exc})")
-            continue
-        save_card(card, path)
-        lines.append(f"- `{name}` — card built from pages {card.source_pages}")
+    with tqdm(
+        total=len(catalogs), desc="Building cards", unit="catalog"
+    ) as bar:
+        for entry in catalogs:
+            name = entry["name"]
+            path = Path(entry["card_path"])
+            if path.exists() and not force:
+                _narrate(f"{name} — card exists, skipped")
+                lines.append(f"- `{name}` — card exists, skipped")
+                bar.update(1)
+                continue
+            _narrate(f"{name} — building the card...")
+            try:
+                card = build_card(name, entry["pages_dir"], cfg)
+            except Exception as exc:  # noqa: BLE001 - report and continue
+                _warn(f"{name} — card build failed: {exc}")
+                lines.append(f"- `{name}` — card build FAILED ({exc})")
+                bar.update(1)
+                continue
+            save_card(card, path)
+            lines.append(
+                f"- `{name}` — card built from pages {card.source_pages}"
+            )
+            bar.update(1)
     report = "\n".join(["Catalog cards finished:", *lines])
     logger.info("cards run finished:\n%s", report)
     return report

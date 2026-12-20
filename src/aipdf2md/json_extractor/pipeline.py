@@ -53,10 +53,40 @@ from aipdf2md.pdf_parser.mdtables import (
     strip_tables,
 )
 from aipdf2md.pdf_parser.pipeline import truncate_excerpt
+from aipdf2md.progress import StageBars
 
 logger = logging.getLogger(__name__)
 
 _PAGE_FILE_RE = re.compile(r"page_(\d+)\.md$")
+
+_BARS: StageBars | None = None
+
+
+def _sync_bars(state: "ExtractState") -> None:
+    """Update the progress bars from the pipeline state.
+
+    Parameters
+    ----------
+    state : ExtractState
+        The current pipeline state.
+    """
+    if _BARS is None or not state["catalogs"]:
+        return
+    idx = min(state["catalog_idx"], len(state["catalogs"]) - 1)
+    _BARS.sync(
+        queue_total=len(state["catalogs"]),
+        queue_done=state["catalog_idx"],
+        item_total=len(state["pages"]),
+        item_done=state["page_idx"],
+        item_desc=state["catalogs"][idx]["name"][:40],
+    )
+
+
+def _close_bars() -> None:
+    """Close the progress bars, if any."""
+    if _BARS is not None:
+        _BARS.close()
+
 
 #: table_kind -> record_kind mapping.
 _RECORD_KIND = {
@@ -1176,7 +1206,9 @@ def _node_write_page(state: ExtractState) -> dict:
         f"{catalog['name']} page {page} — {len(records)} record(s), "
         f"{len(state['page_failures'])} failed chunk(s)"
     )
-    return {"counts": counts, "page_idx": state["page_idx"] + 1}
+    update = {"counts": counts, "page_idx": state["page_idx"] + 1}
+    _sync_bars({**state, **update})
+    return update
 
 
 def _node_next_catalog(state: ExtractState) -> dict:
@@ -1199,10 +1231,12 @@ def _node_next_catalog(state: ExtractState) -> dict:
         f"- `{catalog['name']}` — {records} record(s) in "
         f"`{catalog['jsonl_path']}`",
     ]
-    return {
+    update = {
         "outcomes": outcomes,
         "catalog_idx": state["catalog_idx"] + 1,
     }
+    _sync_bars({**state, **update})
+    return update
 
 
 def _node_finalize(state: ExtractState) -> dict:
@@ -1219,6 +1253,7 @@ def _node_finalize(state: ExtractState) -> dict:
         The ``report`` string.
     """
     report = build_report(state)
+    _close_bars()
     logger.info("extract run finished:\n%s", report)
     return {"report": report}
 
@@ -1397,8 +1432,9 @@ def run(
     """
     load_env()
     cfg = load_config(config_path)
-    global _CFG
+    global _CFG, _BARS
     _CFG = cfg
+    _BARS = StageBars("Extracting catalogs", "catalog", "page")
     setup_logging(
         cfg.logging.level,
         cfg.logging.dir,

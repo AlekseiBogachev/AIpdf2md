@@ -43,6 +43,9 @@ will feed a technologist's assistant agent. There are no tests and no CI yet.
 - `src/aipdf2md/config.py` — `config.yaml` loading (omegaconf, dataclass schema validation).
 - `src/aipdf2md/log.py` — logging setup (module `logging`, files under `logs/`)
   and per-page CSV statistics (`logs/conversion_stats.csv`).
+- `src/aipdf2md/progress.py` — shared tqdm queue+page progress bars
+  (`StageBars`) used by the repair/extract/cards stages; bars are
+  transient and rebuilt from checkpointed state on `--resume`.
 - `.env` is loaded at startup with `override=True` (existing env vars are overwritten).
 - pypdf may be added ONLY if a needed operation is unsupported by docling/pypdfium2;
   such additions must be explicitly reported.

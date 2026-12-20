@@ -36,10 +36,39 @@ from aipdf2md.pdf_parser.tools import (
     set_config,
     vlm_transcribe_page,
 )
+from aipdf2md.progress import StageBars
 
 logger = logging.getLogger(__name__)
 
 _PAGE_FILE_RE = re.compile(r"page_(\d+)\.md$")
+
+_BARS: StageBars | None = None
+
+
+def _sync_bars(state: "RepairState") -> None:
+    """Update the progress bars from the pass state.
+
+    Parameters
+    ----------
+    state : RepairState
+        The current pass state.
+    """
+    if _BARS is None or not state["catalogs"]:
+        return
+    idx = min(state["catalog_idx"], len(state["catalogs"]) - 1)
+    _BARS.sync(
+        queue_total=len(state["catalogs"]),
+        queue_done=state["catalog_idx"],
+        item_total=len(state["candidates"]),
+        item_done=state["page_idx"],
+        item_desc=state["catalogs"][idx]["name"][:40],
+    )
+
+
+def _close_bars() -> None:
+    """Close the progress bars, if any."""
+    if _BARS is not None:
+        _BARS.close()
 
 
 class RepairState(TypedDict):
@@ -676,7 +705,9 @@ def _node_page_next(state: RepairState) -> dict:
     dict
         The advanced ``page_idx``.
     """
-    return {"page_idx": state["page_idx"] + 1}
+    update = {"page_idx": state["page_idx"] + 1}
+    _sync_bars({**state, **update})
+    return update
 
 
 def _node_next_catalog(state: RepairState) -> dict:
@@ -692,7 +723,9 @@ def _node_next_catalog(state: RepairState) -> dict:
     dict
         The advanced ``catalog_idx``.
     """
-    return {"catalog_idx": state["catalog_idx"] + 1}
+    update = {"catalog_idx": state["catalog_idx"] + 1}
+    _sync_bars({**state, **update})
+    return update
 
 
 def _node_finalize(state: RepairState) -> dict:
@@ -709,6 +742,7 @@ def _node_finalize(state: RepairState) -> dict:
         The ``report`` string.
     """
     report = build_report(state)
+    _close_bars()
     logger.info("repair run finished:\n%s", report)
     return {"report": report}
 
@@ -888,6 +922,9 @@ def run(
     )
     checkpoint_path = Path(str(cfg.paths.checkpoint))
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+
+    global _BARS
+    _BARS = StageBars("Repairing catalogs", "catalog", "page")
 
     thread_id = _thread_id(catalog, detect_only, pages)
     config = {"configurable": {"thread_id": thread_id}}
