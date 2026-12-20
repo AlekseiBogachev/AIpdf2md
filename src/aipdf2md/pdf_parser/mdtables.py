@@ -61,6 +61,15 @@ CATALOG_KEYWORDS = (
     "mm",
 )
 
+_MULTI_NUMBER_CELL_RE = re.compile(r"^\d{2,4}\s+\d{2,4}$")
+_BARE_NUMBER_RE = re.compile(r"^\d{1,4}$")
+
+#: TOC-gate threshold for the toc_scramble heuristic.
+TOC_BULLET_LINES_MIN = 3
+#: Scramble-signature thresholds for the toc_scramble heuristic.
+SCRAMBLE_MULTI_NUMBER_CELLS_MIN = 2
+SCRAMBLE_BARE_NUMBER_LINES_MIN = 3
+
 _SEPARATOR_RE = re.compile(r"^\|?[\s:|-]+\|?$")
 
 
@@ -486,6 +495,94 @@ def keyword_hits(text: str) -> int:
     return sum(bool(p.search(lowered)) for p in _KEYWORD_PATTERNS)
 
 
+def _bullet_lines_without_digits(text: str) -> int:
+    """Count ``●``-terminated lines containing no digits.
+
+    TOC section titles detached from their page numbers leave such
+    lines; product pages do not produce them.
+
+    Parameters
+    ----------
+    text : str
+        The page text.
+
+    Returns
+    -------
+    int
+        The number of digit-less ``●``-lines.
+    """
+    return sum(
+        (line := raw.strip()).endswith("●")
+        and not any(c.isdigit() for c in line)
+        for raw in text.splitlines()
+    )
+
+
+def _toc_gate(text: str) -> bool:
+    """Check whether a page looks like a table of contents / structure.
+
+    The gate: a TOC heading stem, or several ``●``-terminated titles
+    without digits (series/grade codes on product pages deliberately
+    do NOT open the gate — they match the series-code pattern too).
+
+    Parameters
+    ----------
+    text : str
+        The page text.
+
+    Returns
+    -------
+    bool
+        True when the page looks structural rather than a product page.
+    """
+    for line in text.splitlines():
+        lowered = line.strip().lower()
+        if lowered.startswith("#") and (
+            "содержан" in lowered or "оглавлен" in lowered
+        ):
+            return True
+    return _bullet_lines_without_digits(text) >= TOC_BULLET_LINES_MIN
+
+
+def toc_scramble(text: str, tables: list[PipeTable]) -> bool:
+    """Check whether a TOC-like page got column-scrambled.
+
+    A 2–3-column table of contents read in the wrong order leaves
+    signatures: cells gluing two page numbers (``038 084``), page
+    numbers dumped as bare-number lines, or ``●``-terminated section
+    titles detached from their page numbers. Fires only when the TOC
+    gate also holds; goes through the LLM confirm like the other
+    non-collapsed triggers.
+
+    Parameters
+    ----------
+    text : str
+        The page text.
+    tables : list[PipeTable]
+        The page's parsed tables.
+
+    Returns
+    -------
+    bool
+        True when the page looks like a scrambled TOC.
+    """
+    if not _toc_gate(text):
+        return False
+    if _bullet_lines_without_digits(text) >= TOC_BULLET_LINES_MIN:
+        return True
+    multi_number_cells = sum(
+        bool(_MULTI_NUMBER_CELL_RE.match(cell))
+        for table in tables
+        for row in table.rows
+        for cell in row
+    )
+    if multi_number_cells >= SCRAMBLE_MULTI_NUMBER_CELLS_MIN:
+        return True
+    lines = [line.strip() for line in text.splitlines()]
+    bare_numbers = sum(bool(_BARE_NUMBER_RE.match(line)) for line in lines)
+    return bare_numbers >= SCRAMBLE_BARE_NUMBER_LINES_MIN
+
+
 def analyze_page(text: str) -> list[str]:
     """Run all structural heuristics over one Markdown page.
 
@@ -499,7 +596,8 @@ def analyze_page(text: str) -> list[str]:
     list[str]
         Sorted unique trigger labels (empty for a healthy page):
         ``collapsed_table``, ``code_dash_rate``, ``code_empty``,
-        ``shape_outlier``, ``row_width_mismatch``, ``vanished_table``.
+        ``shape_outlier``, ``row_width_mismatch``, ``vanished_table``,
+        ``toc_scramble``.
     """
     triggers: set[str] = set()
     tables = find_tables(text)
@@ -522,6 +620,8 @@ def analyze_page(text: str) -> list[str]:
         and keyword_hits(text) >= PAGE_KEYWORD_HITS_MIN
     ):
         triggers.add("vanished_table")
+    if toc_scramble(text, tables):
+        triggers.add("toc_scramble")
     result = sorted(triggers)
     if result:
         logger.debug("analyze_page: triggers=%s", result)

@@ -41,6 +41,8 @@ into a single cell, a single line, or a run of prose.
 - If a table is too wide or too long, render it as several Markdown \
 tables over row ranges, repeating the header each time — never compress \
 or merge rows to save space.
+- Read multi-column layouts column by column; never merge two columns \
+into one line.
 - Copy order codes, article numbers, and part numbers character for \
 character; never truncate, abbreviate, or complete them by guessing. If \
 a character is unreadable, write `[?]` in its place.
@@ -62,9 +64,12 @@ technical tooling catalog.
 Decide whether the page below is genuinely BROKEN, meaning its table \
 content is unusable: the table collapsed into a single cell, a single \
 line, or a run of prose; order codes are systematically truncated or \
-missing; or the page is clearly a product table whose table is absent \
-entirely. Ordinary imperfections (a few empty cells, a missing value \
-here and there, sparse or misaligned columns) are NOT broken.
+missing; the page is clearly a product table whose table is absent \
+entirely; or a multi-column table of contents got scrambled — titles \
+and page numbers glued into wrong cells or torn apart (e.g. ``038 \
+084`` in one cell, bare numbers as separate lines). Ordinary \
+imperfections (a few empty cells, a missing value here and there, \
+sparse or misaligned columns) are NOT broken.
 
 The heuristic signals that flagged this page are listed below — treat \
 them as hints, not as proof.

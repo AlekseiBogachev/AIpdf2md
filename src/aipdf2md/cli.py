@@ -128,6 +128,13 @@ def convert(
     "overwritten. The candidate list goes to the report and the log.",
 )
 @click.option(
+    "--pages",
+    "pages",
+    default=None,
+    help="Comma-separated page numbers to repair manually (requires "
+    "--catalog; skips detection and the confirm step).",
+)
+@click.option(
     "--config-path",
     "-c",
     type=click.Path(exists=False, path_type=Path),
@@ -143,16 +150,28 @@ def convert(
 def repair(
     catalog: str | None,
     detect_only: bool,
+    pages: str | None,
     config_path: Path | None,
     resume: bool,
 ) -> None:
     """Detect and repair pages whose tables broke during conversion."""
     from aipdf2md.pdf_parser.repair import run
 
+    if pages is not None and catalog is None:
+        raise click.UsageError("--pages requires --catalog.")
+    page_list = None
+    if pages is not None:
+        try:
+            page_list = [int(part) for part in pages.split(",")]
+        except ValueError as exc:
+            raise click.UsageError(
+                "--pages must be comma-separated integers."
+            ) from exc
     try:
         report = run(
             catalog=catalog,
             detect_only=detect_only,
+            pages=page_list,
             config_path=config_path,
             resume=resume,
         )

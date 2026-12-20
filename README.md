@@ -212,6 +212,11 @@ and scored by structural heuristics:
 | `shape_outlier` | Rows dramatically shorter than the column's modal code shape (≥ 80% share), e.g. `PM81-31-` among `PM81-31-02040`. |
 | `row_width_mismatch` | Rows whose cell count differs from the header. |
 | `vanished_table` | No pipe table on a digit-dense page with catalog vocabulary (order-code headers, standards, parameter codes) — the table disappeared during conversion. |
+| `toc_scramble` | TOC-like page (a contents heading or several `●`-titles without digits) with column-scramble signatures: two page numbers glued in one cell (`038 084`), page numbers dumped as bare-number lines, or `●`-titles detached from their numbers. Goes through the confirm step. |
+
+Manual page lists bypass detection and the confirm step (the user is
+the confirmation); `toc_scramble` candidates go through the LLM confirm
+like the other non-`collapsed_table` triggers.
 
 The order-code column is found by header keywords (`артикул`, `код для
 заказа`, `код заказа`, `обозначение`, and English counterparts); with
@@ -239,6 +244,8 @@ Start with a dry run — the candidate list costs no LLM calls:
 uv run aipdf2md repair --detect-only        # list suspects, touch nothing
 uv run aipdf2md repair                      # confirm + repair everything
 uv run aipdf2md repair --catalog tactic-sverla-monolitnye-2026
+uv run aipdf2md repair --catalog stratec-gesac-frezernyj-instrument-2025 --pages 3,19
+                                            # manual list, skips detect + confirm
 uv run aipdf2md repair --resume             # continue an interrupted run
 ```
 

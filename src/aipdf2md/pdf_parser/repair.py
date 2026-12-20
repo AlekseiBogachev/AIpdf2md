@@ -71,6 +71,8 @@ class RepairState(TypedDict):
         Optional single-catalog restriction.
     detect_only : bool
         Stop after detection (no confirm/VLM calls).
+    manual_pages : list[int]
+        Manually requested page numbers (skip detection and confirm).
     error : str
         Fatal error message, if any.
     report : str
@@ -89,6 +91,7 @@ class RepairState(TypedDict):
     backup_stamp: str
     catalog_filter: str | None
     detect_only: bool
+    manual_pages: list[int]
     error: str
     report: str
 
@@ -245,6 +248,36 @@ def detect_candidates(pages_dir: str) -> list[dict]:
                 }
             )
     candidates.sort(key=lambda c: c["page"])
+    return candidates
+
+
+def manual_candidates(pages_dir: str, pages: list[int]) -> list[dict]:
+    """Build candidates from a manual page list (detection bypassed).
+
+    Parameters
+    ----------
+    pages_dir : str
+        Directory with ``page_<NNN>.md`` files.
+    pages : list[int]
+        The manually requested page numbers.
+
+    Returns
+    -------
+    list[dict]
+        Candidates with ``page``, ``page_file`` and
+        ``triggers=["manual"]`` for pages whose files exist.
+    """
+    candidates = []
+    for page_file in sorted(Path(pages_dir).glob("page_*.md")):
+        match = _PAGE_FILE_RE.search(page_file.name)
+        if match is not None and int(match.group(1)) in pages:
+            candidates.append(
+                {
+                    "page": int(match.group(1)),
+                    "page_file": str(page_file),
+                    "triggers": ["manual"],
+                }
+            )
     return candidates
 
 
@@ -463,9 +496,26 @@ def _node_detect(state: RepairState) -> dict:
         The ``candidates`` list and updated ``outcomes``.
     """
     catalog = state["catalogs"][state["catalog_idx"]]
+    outcomes = list(state["outcomes"])
+    if state["manual_pages"]:
+        candidates = manual_candidates(
+            catalog["pages_dir"], state["manual_pages"]
+        )
+        missing = sorted(
+            set(state["manual_pages"]) - {c["page"] for c in candidates}
+        )
+        if missing:
+            _warn(f"{catalog['name']}: no page files for {missing}")
+        _narrate(f"{catalog['name']}: {len(candidates)} manual candidate(s)")
+        if state["detect_only"]:
+            outcomes.append(
+                f"- `{catalog['name']}` — {len(candidates)} manual "
+                "candidate(s) (detect-only)"
+            )
+            candidates = []
+        return {"candidates": candidates, "page_idx": 0, "outcomes": outcomes}
     _narrate(f"Detecting broken pages in {catalog['name']}...")
     candidates = detect_candidates(catalog["pages_dir"])
-    outcomes = list(state["outcomes"])
     if not candidates:
         outcomes.append(f"- `{catalog['name']}` — no suspicious pages")
     elif state["detect_only"]:
@@ -509,10 +559,11 @@ def _node_confirm(state: RepairState) -> dict:
     cfg = _cfg()
     candidate = state["candidates"][state["page_idx"]]
     old_text = Path(candidate["page_file"]).read_text(encoding="utf-8")
-    if "collapsed_table" in candidate["triggers"]:
-        # A collapsed table is a structural certainty (a single
-        # digit-dense giant cell): an LLM verdict on a truncated
-        # excerpt only adds false alarms here, so skip the confirm.
+    triggers = candidate["triggers"]
+    if "manual" in triggers or "collapsed_table" in triggers:
+        # Manual pages: the user IS the confirmation. Collapsed tables:
+        # a structural certainty (a single digit-dense giant cell), and
+        # an LLM verdict on a truncated excerpt only adds false alarms.
         return {"confirmed": True, "old_text": old_text}
     if not cfg.repair.confirm_with_llm:
         return {"confirmed": True, "old_text": old_text}
@@ -763,7 +814,11 @@ def build_repair(checkpointer=None):
     return builder.compile(checkpointer=checkpointer)
 
 
-def _thread_id(catalog_filter: str | None, detect_only: bool) -> str:
+def _thread_id(
+    catalog_filter: str | None,
+    detect_only: bool,
+    pages: list[int] | None,
+) -> str:
     """Derive a deterministic checkpoint thread id from the invocation.
 
     Parameters
@@ -772,13 +827,15 @@ def _thread_id(catalog_filter: str | None, detect_only: bool) -> str:
         Single-catalog restriction.
     detect_only : bool
         Detection-only mode.
+    pages : list[int] | None
+        Manual page list.
 
     Returns
     -------
     str
         A stable thread id for ``--resume``.
     """
-    key = "|".join(str(part) for part in (catalog_filter, detect_only))
+    key = "|".join(str(part) for part in (catalog_filter, detect_only, pages))
     digest = hashlib.sha1(key.encode()).hexdigest()[:16]
     return f"repair-{digest}"
 
@@ -786,6 +843,7 @@ def _thread_id(catalog_filter: str | None, detect_only: bool) -> str:
 def run(
     catalog: str | None = None,
     detect_only: bool = False,
+    pages: list[int] | None = None,
     config_path: str | Path | None = None,
     resume: bool = False,
 ) -> str:
@@ -806,6 +864,9 @@ def run(
     detect_only : bool, optional
         Stop after detection: no confirm/VLM calls, nothing is
         overwritten. The candidate list goes to the report and the log.
+    pages : list[int] | None, optional
+        Manually requested page numbers (requires ``catalog``): detection
+        and the confirm step are skipped — the user is the confirmation.
     config_path : str | Path | None, optional
         Explicit path to ``config.yaml``.
     resume : bool, optional
@@ -828,7 +889,7 @@ def run(
     checkpoint_path = Path(str(cfg.paths.checkpoint))
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
 
-    thread_id = _thread_id(catalog, detect_only)
+    thread_id = _thread_id(catalog, detect_only, pages)
     config = {"configurable": {"thread_id": thread_id}}
     initial: RepairState = {
         "catalogs": [],
@@ -843,6 +904,7 @@ def run(
         "backup_stamp": datetime.now().strftime("%Y%m%dT%H%M%S"),
         "catalog_filter": catalog,
         "detect_only": detect_only,
+        "manual_pages": pages or [],
         "error": "",
         "report": "",
     }
