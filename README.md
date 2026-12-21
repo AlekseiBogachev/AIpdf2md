@@ -73,6 +73,11 @@ data/
 record id hash. The path rules are implemented in
 `aipdf2md.data_layout`.
 
+All output directories (`data/processed/markdown/`, `data/processed/json/`,
+`data/interim/`, `logs/` and the per-catalog subdirectories inside them)
+are created automatically on the first write — an empty `data/processed/`
+or `data/interim/` is a valid starting state.
+
 ### File selection per stage
 
 - **`convert`** reads `<catalog>.pdf` from `pdf_parser.input_dir`. Batch
