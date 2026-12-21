@@ -2,7 +2,8 @@
 
 Three check families per catalog:
 
-- per-line validation: every line of ``<catalog>.jsonl`` parses and
+- per-line validation: every line of
+  ``<json_extractor.output_dir>/<catalog>/records.jsonl`` parses and
   validates against :class:`~aipdf2md.json_extractor.schema.ToolRecord`;
 - cross-record checks: duplicate ids, empty articles, ``tool`` records
   with null ``tool_type``/``operation``, parameter value domain
@@ -48,7 +49,7 @@ def validate_jsonl(path: str | Path) -> dict:
     Parameters
     ----------
     path : str | Path
-        The ``<catalog>.jsonl`` file.
+        The catalog's ``records.jsonl`` file.
 
     Returns
     -------
@@ -174,8 +175,7 @@ def run(
     Parameters
     ----------
     catalog : str | None, optional
-        Restrict the run to one catalog name (with or without the
-        ``_pages`` suffix).
+        Restrict the run to one catalog name.
     config_path : str | Path | None, optional
         Explicit path to ``config.yaml``.
 

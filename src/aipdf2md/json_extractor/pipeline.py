@@ -4,13 +4,15 @@ One record per tooling position is extracted from the converted
 catalog pages: deterministic code (``mdtables``) parses the pipe
 tables, the LLM only adds semantics (table classification and column/row
 mapping, structured output per table chunk). Results stream into
-``<json_extractor.output_dir>/<catalog>.jsonl`` with idempotent per-page
-block writes; failed LLM calls land in ``<catalog>.failures.jsonl``
+``<json_extractor.output_dir>/<catalog>/records.jsonl`` with idempotent
+per-page block writes; failed LLM calls land in
+``<json_extractor.output_dir>/<catalog>/failures.jsonl``
 (``--retry-failed`` reprocesses exactly those pages); a per-page audit
-trail goes to ``<catalog>.pages.jsonl`` for the coverage cross-check of
-``aipdf2md validate``. The graph is checkpointed with ``SqliteSaver``
-into ``json_extractor.checkpoint`` (thread ids carry the ``extract-``
-prefix), resumable with ``--resume``.
+trail goes to ``<json_extractor.output_dir>/<catalog>/pages.jsonl`` for
+the coverage cross-check of ``aipdf2md validate``. The graph is
+checkpointed with ``SqliteSaver`` into ``json_extractor.checkpoint``
+(thread ids carry the ``extract-`` prefix), resumable with
+``--resume``.
 """
 
 import hashlib
@@ -28,9 +30,15 @@ from omegaconf import DictConfig
 from tqdm import tqdm
 
 from aipdf2md.config import load_config, load_env
+from aipdf2md.data_layout import (
+    audit_path,
+    card_path,
+    failures_path,
+    records_path,
+    select_catalogs,
+)
 from aipdf2md.json_extractor.cards import (
     build_card,
-    card_path,
     load_card,
     page_file_for,
     save_card,
@@ -112,7 +120,8 @@ class ExtractState(TypedDict):
     ----------
     catalogs : list[dict]
         Queue of catalogs: ``name``, ``pages_dir``, ``jsonl_path``,
-        ``failures_path``, ``audit_path``, ``card_path``.
+        ``failures_path``, ``audit_path``, ``card_path`` (each file
+        inside ``<json_extractor.output_dir>/<catalog>/``).
     catalog_idx : int
         Index of the catalog being processed.
     card : dict
@@ -237,12 +246,13 @@ def list_catalogs(
     Parameters
     ----------
     processed_dir : str | Path
-        Directory holding the ``<stem>_pages/`` page directories.
+        Markdown root holding the ``<catalog>/page_NNN.md`` directories.
     extraction_dir : str | Path
-        Directory for the extraction outputs.
+        Root directory of the JSON outputs (one subdirectory per
+        catalog).
     name_filter : str | None
-        Restrict the queue to one catalog name (with or without the
-        ``_pages`` suffix); None selects every catalog.
+        Restrict the queue to one catalog name; None selects every
+        catalog.
 
     Returns
     -------
@@ -250,25 +260,16 @@ def list_catalogs(
         Catalog entries with ``name``, ``pages_dir``, ``jsonl_path``,
         ``failures_path``, ``audit_path`` and ``card_path``.
     """
-    extraction = Path(extraction_dir)
     queue = []
-    for pages_dir in sorted(Path(processed_dir).glob("*_pages")):
-        if not pages_dir.is_dir():
-            continue
-        name = pages_dir.name
-        if name_filter is not None and name_filter not in (
-            name,
-            name.removesuffix("_pages"),
-        ):
-            continue
+    for name, pages_dir in select_catalogs(processed_dir, name_filter):
         queue.append(
             {
                 "name": name,
                 "pages_dir": str(pages_dir),
-                "jsonl_path": str(extraction / f"{name}.jsonl"),
-                "failures_path": str(extraction / f"{name}.failures.jsonl"),
-                "audit_path": str(extraction / f"{name}.pages.jsonl"),
-                "card_path": str(card_path(extraction, name)),
+                "jsonl_path": str(records_path(extraction_dir, name)),
+                "failures_path": str(failures_path(extraction_dir, name)),
+                "audit_path": str(audit_path(extraction_dir, name)),
+                "card_path": str(card_path(extraction_dir, name)),
             }
         )
     logger.info("extract queue: %d catalog(s)", len(queue))
@@ -399,7 +400,7 @@ def failure_pages(failures_path: str | Path) -> list[int]:
     Parameters
     ----------
     failures_path : str | Path
-        The ``<catalog>.failures.jsonl`` file.
+        The catalog's ``failures.jsonl`` file.
 
     Returns
     -------
@@ -855,7 +856,7 @@ def audit_line(state: ExtractState) -> dict:
     Returns
     -------
     dict
-        The audit line for ``<catalog>.pages.jsonl``.
+        The audit line for the catalog's ``pages.jsonl``.
     """
     page = state["pages"][state["page_idx"]]
     return {
@@ -1415,8 +1416,7 @@ def run(
     Parameters
     ----------
     catalog : str | None, optional
-        Restrict the run to one catalog name (with or without the
-        ``_pages`` suffix).
+        Restrict the run to one catalog name.
     limit : int | None, optional
         Process at most this many table-bearing pages per catalog
         (pilot runs).

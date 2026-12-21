@@ -318,13 +318,11 @@ def make_pages_dir(pdf_path: str) -> str:
     Returns
     -------
     str
-        Directory path under the configured ``paths.processed_dir``:
-        ``<stem>_pages``. Used in split-pages mode, where each converted
-        page is written to its own Markdown file.
+        Directory path under the configured ``pdf_parser.output_dir``:
+        ``<stem>`` (the catalog id). Used in split-pages mode, where each
+        converted page is written to its own Markdown file.
     """
-    output = (
-        Path(str(_cfg().pdf_parser.output_dir)) / f"{Path(pdf_path).stem}_pages"
-    )
+    output = Path(str(_cfg().pdf_parser.output_dir)) / Path(pdf_path).stem
     logger.info("make_pages_dir: %s -> %s", pdf_path, output)
     return str(output)
 

@@ -56,7 +56,7 @@ def cli() -> None:
     help="Write each converted page to its own Markdown file instead of "
     "one combined file. With --input-file, --output-file names the pages "
     "directory; in batch mode pages go to "
-    "<pdf_parser.output_dir>/<name>_pages/.",
+    "<pdf_parser.output_dir>/<name>/ (one directory per catalog).",
 )
 @click.option(
     "--config-path",
@@ -117,10 +117,9 @@ def convert(
     "--catalog",
     "catalog",
     default=None,
-    help="Restrict the run to one catalog name (with or without the "
-    "'_pages' suffix). Default: every catalog under "
-    "pdf_parser.output_dir (repair) or json_extractor.input_dir "
-    "(cards/extract/validate).",
+    help="Restrict the run to one catalog name (the Markdown directory "
+    "name). Default: every catalog under pdf_parser.output_dir (repair) "
+    "or json_extractor.input_dir (cards/extract/validate).",
 )
 @click.option(
     "--detect-only",
@@ -187,10 +186,9 @@ def repair(
     "--catalog",
     "catalog",
     default=None,
-    help="Restrict the run to one catalog name (with or without the "
-    "'_pages' suffix). Default: every catalog under "
-    "pdf_parser.output_dir (repair) or json_extractor.input_dir "
-    "(cards/extract/validate).",
+    help="Restrict the run to one catalog name (the Markdown directory "
+    "name). Default: every catalog under pdf_parser.output_dir (repair) "
+    "or json_extractor.input_dir (cards/extract/validate).",
 )
 @click.option(
     "--force",
@@ -221,10 +219,9 @@ def cards(catalog: str | None, force: bool, config_path: Path | None) -> None:
     "--catalog",
     "catalog",
     default=None,
-    help="Restrict the run to one catalog name (with or without the "
-    "'_pages' suffix). Default: every catalog under "
-    "pdf_parser.output_dir (repair) or json_extractor.input_dir "
-    "(cards/extract/validate).",
+    help="Restrict the run to one catalog name (the Markdown directory "
+    "name). Default: every catalog under pdf_parser.output_dir (repair) "
+    "or json_extractor.input_dir (cards/extract/validate).",
 )
 @click.option(
     "--config-path",
@@ -251,10 +248,9 @@ def validate(catalog: str | None, config_path: Path | None) -> None:
     "--catalog",
     "catalog",
     default=None,
-    help="Restrict the run to one catalog name (with or without the "
-    "'_pages' suffix). Default: every catalog under "
-    "pdf_parser.output_dir (repair) or json_extractor.input_dir "
-    "(cards/extract/validate).",
+    help="Restrict the run to one catalog name (the Markdown directory "
+    "name). Default: every catalog under pdf_parser.output_dir (repair) "
+    "or json_extractor.input_dir (cards/extract/validate).",
 )
 @click.option(
     "--limit",

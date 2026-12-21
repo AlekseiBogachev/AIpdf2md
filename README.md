@@ -41,6 +41,66 @@ flowchart LR
   exit-code gate for DB loads. See [Validating
   JSONL](#validating-jsonl).
 
+## Data layout
+
+All workflow data lives under `data/` (gitignored):
+
+```
+data/
+├── raw/
+│   └── <catalog>.pdf                  # source PDFs
+├── interim/
+│   ├── checkpoints.sqlite             # convert + repair checkpoints
+│   ├── json_extractor.sqlite          # extraction checkpoints
+│   └── repair_backup/
+│       └── <timestamp>/
+│           └── <catalog>/
+│               └── page_NNN.md        # original before repair
+└── processed/
+    ├── markdown/
+    │   └── <catalog>/
+    │       └── page_NNN.md            # converted pages
+    └── json/
+        └── <catalog>/
+            ├── card.json              # catalog card
+            ├── records.jsonl          # extracted records
+            ├── pages.jsonl            # per-page extraction audit
+            └── failures.jsonl         # failed LLM chunks
+```
+
+`<catalog>` is the source PDF stem everywhere — directory name, the
+`catalog` field of cards and records, the `--catalog` filter and the
+record id hash. The path rules are implemented in
+`aipdf2md.data_layout`.
+
+### File selection per stage
+
+- **`convert`** reads `<catalog>.pdf` from `pdf_parser.input_dir`. Batch
+  `--split-pages` writes `<pdf_parser.output_dir>/<catalog>/page_NNN.md`;
+  single-file modes write `<stem>.md`, `<stem>_page_<N>.md` or
+  `<stem>_pages_<S>-<E>.md` directly into `pdf_parser.output_dir`. Later
+  stages consider only immediate subdirectories of the Markdown root, so
+  those single-file outputs are ignored.
+- **`repair`** enumerates the immediate subdirectories of
+  `pdf_parser.output_dir` (or one `<catalog>` with `--catalog`); the
+  pages are the `page_NNN.md` files inside, and the source PDF is
+  `<pdf_parser.input_dir>/<catalog>.pdf`. Overwritten pages are backed up
+  to `<pdf_parser.repair.backup_dir>/<timestamp>/<catalog>/page_NNN.md`.
+- **`cards`** enumerates the same Markdown subdirectories under
+  `json_extractor.input_dir` and writes
+  `<json_extractor.output_dir>/<catalog>/card.json`; an existing card is
+  skipped unless `--force` is given.
+- **`extract`** enumerates the same catalogs, reads `card.json` (lazily
+  building it if missing), processes the table-bearing pages of
+  `<json_extractor.input_dir>/<catalog>/` (or only the pages listed in
+  `failures.jsonl` with `--retry-failed`) and writes `records.jsonl`,
+  `pages.jsonl` and `failures.jsonl` into
+  `<json_extractor.output_dir>/<catalog>/`.
+- **`validate`** enumerates the same catalogs; per catalog it validates
+  `records.jsonl` against the Markdown pages, `failures.jsonl` and
+  `pages.jsonl`. Catalogs without `records.jsonl` are reported as
+  skipped.
+
 ## PDF to Markdown conversion
 
 The conversion processes each page through a quality triage chain and
@@ -105,6 +165,7 @@ reused as a building block of a larger multi-agent system.
 | `aipdf2md.json_extractor.validate` | Output validation (`aipdf2md validate`): schema, cross-record and coverage checks, exit-code gate. |
 | `aipdf2md.json_extractor.prompts` | LLM prompts of the extraction stage (English only). |
 | `aipdf2md.config` | `config.yaml` and `.env` loading (omegaconf structured config + dotenv). |
+| `aipdf2md.data_layout` | Path rules of the `data/` layout shared by all stages: catalog discovery, JSON artifact paths, source PDF path. |
 | `aipdf2md.log` | Logging setup and CSV conversion statistics under `logs/`. |
 
 ## Checkpoints & resume
@@ -172,7 +233,7 @@ resets all runs.
 | `parse_page_docling` | Parses one page with docling into Markdown, with or without OCR. |
 | `vlm_transcribe_page` | Rasterizes a page (pypdfium2) and transcribes it with a VLM via an OpenAI-compatible provider. |
 | `make_output_path` | Builds the default output path under `pdf_parser.output_dir`. |
-| `make_pages_dir` | Builds the default per-page output directory under `pdf_parser.output_dir` for `--split-pages` batch mode. |
+| `make_pages_dir` | Builds the default per-page output directory `<pdf_parser.output_dir>/<stem>` for `--split-pages` batch mode. |
 | `make_page_path` | Builds the zero-padded `page_<NNN>.md` file path for one page in `--split-pages` mode. |
 | `save_markdown` | Writes or appends Markdown to a file. |
 
@@ -263,7 +324,7 @@ Extraction needs facts a product page never repeats: the manufacturer,
 the marketing series map (series code → tool type, operation, standard,
 material, page range), the parameter-units legend, the
 workpiece-material conventions. These are summarized once per catalog
-into a **catalog card** (`<json_extractor.output_dir>/<catalog>.card.json`),
+into a **catalog card** (`<json_extractor.output_dir>/<catalog>/card.json`),
 built from the title, table-of-contents and legend pages with a single
 structured-output LLM call (`json_extractor.model`). Cards are a cheap,
 human-reviewable quality gate before the expensive extraction run —
@@ -271,7 +332,7 @@ open one and fix it by hand if the manufacturer or a series is wrong.
 
 ```json
 {
-  "catalog": "stratec-tactic-metchiki-2026_pages",
+  "catalog": "stratec-tactic-metchiki-2026",
   "manufacturer": "TACTIC",
   "year": "2026",
   "domain": "инструмент для нарезания резьбы",
@@ -313,7 +374,8 @@ uv run aipdf2md cards --force            # rebuild all cards from scratch
 
 The extraction stage turns the converted catalogs into structured
 records — one record per tooling position (per table row with an order
-code), written as JSONL to `<json_extractor.output_dir>/<catalog>.jsonl`.
+code), written as JSONL to
+`<json_extractor.output_dir>/<catalog>/records.jsonl`.
 Deterministic code parses the Markdown pipe tables and the page
 context; the LLM (`json_extractor.model`) only adds semantics — one
 structured-output call per table (chunked into row ranges of
@@ -346,7 +408,7 @@ hallucinates one, e.g. from a column letter).
 {
   "id": "9187a04cf23211ac",
   "article": "PM81-31-04070",
-  "catalog": "stratec-tactic-metchiki-2026_pages",
+  "catalog": "stratec-tactic-metchiki-2026",
   "page": 47,
   "source_page_file": "page_47.md",
   "table_index": 0,
@@ -381,11 +443,13 @@ cutting-conditions tables yield their own typed records and a short
 summary string on matching tool records.
 
 Failure policy mirrors the conversion: a failed LLM call never kills
-the run — the chunk lands in `<catalog>.failures.jsonl` and is
+the run — the chunk lands in
+`<json_extractor.output_dir>/<catalog>/failures.jsonl` and is
 reprocessed with `--retry-failed`. Every page is also audited in
-`<catalog>.pages.jsonl` (table kinds, record counts) for the coverage
-cross-check of `aipdf2md validate`. The graph is checkpointed into
-`json_extractor.checkpoint` (thread ids carry the `extract-` prefix);
+`<json_extractor.output_dir>/<catalog>/pages.jsonl` (table kinds,
+record counts) for the coverage cross-check of `aipdf2md validate`. The
+graph is checkpointed into `json_extractor.checkpoint` (thread ids carry
+the `extract-` prefix);
 `--resume` repeats the same command. A tqdm progress bar (catalogs +
 pages) and status narration show the run live. Start with a pilot:
 
@@ -401,19 +465,19 @@ uv run aipdf2md extract --resume             # continue an interrupted run
 
 `aipdf2md validate` gates the extraction output before any downstream
 consumer (a DB loader can simply call it first). The command has no own
-config keys: it reads `json_extractor.input_dir` (the page directories
-for the coverage re-scan) and `json_extractor.output_dir` (the JSONL
-files). Per catalog it checks `<catalog>.jsonl`:
+config keys: it reads `json_extractor.input_dir` (the Markdown
+directories for the coverage re-scan) and `json_extractor.output_dir`
+(one JSON directory per catalog). Per catalog it checks
+`<json_extractor.output_dir>/<catalog>/records.jsonl`:
 
 - **per line**: parses and validates against the `ToolRecord` schema;
 - **cross-record**: duplicate `id`s, empty `article`s, `tool` records
   with null `tool_type`/`operation`, parameter values outside the
   `number | string | [min, max]` domain;
 - **coverage**: the catalog is re-scanned with `mdtables` and compared
-  against the records, `<catalog>.failures.jsonl` and the
-  `<catalog>.pages.jsonl` audit — table-bearing pages with zero
-  records and no legitimate explanation (all tables classified
-  `toc`/`material_groups`/`other`) are listed.
+  against the records, `failures.jsonl` and the `pages.jsonl` audit —
+  table-bearing pages with zero records and no legitimate explanation
+  (all tables classified `toc`/`material_groups`/`other`) are listed.
 
 Hard failures (unparseable line, schema/domain violation, duplicate
 id) set a **non-zero exit code**; soft findings are report-only.
@@ -476,7 +540,8 @@ pdf_parser:                  # PDF -> Markdown stage: `aipdf2md convert` and
                              # `aipdf2md repair` (repair also consumes this
                              # group's judge/vlm/input_dir/output_dir/checkpoint)
   input_dir: ./data/raw      # source PDFs (batch convert + repair source)
-  output_dir: ./data/processed
+  output_dir: ./data/processed/markdown
+                             # converted Markdown (one directory per catalog)
   checkpoint: data/interim/checkpoints.sqlite
 
   judge:                     # quality-judge LLM (conversion triage verdicts
@@ -515,9 +580,10 @@ pdf_parser:                  # PDF -> Markdown stage: `aipdf2md convert` and
 
 json_extractor:              # Markdown -> JSON stage: `aipdf2md cards`,
                              # `aipdf2md extract`, `aipdf2md validate`
-  input_dir: ./data/processed
-  output_dir: ./data/processed/extraction
-  checkpoint: data/interim/extraction.sqlite
+  input_dir: ./data/processed/markdown
+  output_dir: ./data/processed/json
+                             # per-catalog JSON artifacts
+  checkpoint: data/interim/json_extractor.sqlite
 
   model: qwen/qwen3-235b-a22b-2507
   temperature: 0.0
@@ -612,9 +678,9 @@ plain `aipdf2md` was used before).
 | From page 10 to the end | `uv run aipdf2md convert -i data/raw/catalog.pdf -o out/tail.md -s 10` |
 | First 10 pages | `uv run aipdf2md convert -i data/raw/catalog.pdf -o out/head.md -e 10` |
 | Resume a single-file run | `uv run aipdf2md convert -i data/raw/catalog.pdf -o out/catalog.md --resume` |
-| Single file, one Markdown file per page | `uv run aipdf2md convert -i data/raw/catalog.pdf -o out/catalog_pages --split-pages` |
+| Single file, one Markdown file per page | `uv run aipdf2md convert -i data/raw/catalog.pdf -o out/catalog --split-pages` |
 | Batch: one Markdown file per page | `uv run aipdf2md convert --split-pages` |
-| Resume a split run | `uv run aipdf2md convert -i data/raw/catalog.pdf -o out/catalog_pages --split-pages --resume` |
+| Resume a split run | `uv run aipdf2md convert -i data/raw/catalog.pdf -o out/catalog --split-pages --resume` |
 | Alternative config file | `uv run aipdf2md convert -c configs/experiment.yaml` |
 | LangSmith tracing | `LANGSMITH_TRACING=true LANGSMITH_API_KEY=... uv run aipdf2md convert` |
 
@@ -633,8 +699,9 @@ Default output naming in `pdf_parser.output_dir`:
 
 With `--split-pages`, each converted page is written to its own file
 instead: `-o` names the pages directory in single-file mode (e.g.
-`out/catalog_pages/page_005.md`), and batch mode uses
-`<pdf_parser.output_dir>/<name>_pages/page_<NNN>.md`. Page numbers are
+`out/catalog/page_005.md`), and batch mode uses
+`<pdf_parser.output_dir>/<name>/page_<NNN>.md` (one directory per
+catalog, named like the PDF stem). Page numbers are
 absolute (page 50 of the document is always `page_050.md`) and zero-padded
 to the width of the document's page count, so the files sort naturally.
 Each page file starts with the same `## Page N` heading as the combined
@@ -652,15 +719,17 @@ docling+OCR, VLM, or VLM (failed)).
 
 ```
 AIpdf2md/
-├── src/aipdf2md/       # the package: cli (group), config, log, progress
-│   └── pdf_parser/     # the PDF → Markdown stage: pipeline, tools, prompts
+├── src/aipdf2md/       # the package: cli (group), config, data_layout,
+│   │                   # log, progress
+│   ├── pdf_parser/     # the PDF → Markdown stage: pipeline, tools, prompts
 │   └── json_extractor/ # the Markdown → JSON stage: pipeline, cards,
 │                       # schema, normalize, validate, prompts
-├── data/
-│   ├── raw/            # source PDFs (gitignored)
-│   ├── interim/        # intermediate files: checkpoints.sqlite,
-│   │                   # repair backups (gitignored)
-│   └── processed/      # final Markdown output (gitignored)
+├── data/               # see "Data layout" (gitignored)
+│   ├── raw/            # source PDFs
+│   ├── interim/        # checkpoints sqlite dbs, repair backups
+│   └── processed/
+│       ├── markdown/   # converted catalogs (<catalog>/page_NNN.md)
+│       └── json/       # extraction artifacts (<catalog>/*)
 ├── notebooks/          # Jupyter experiments
 ├── logs/               # run logs (gitignored)
 ├── config.yaml         # provider / paths / judge / VLM / OCR / logging

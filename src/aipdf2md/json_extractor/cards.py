@@ -7,7 +7,7 @@ page range), the parameter-units legend and the workpiece-material
 conventions. Cards are built once per catalog by ``aipdf2md cards``
 (title + table-of-contents + legend pages, one structured-output LLM
 call) and written to
-``<json_extractor.output_dir>/<catalog>.card.json``,
+``<json_extractor.output_dir>/<catalog>/card.json``,
 where they can be reviewed and hand-edited before the extraction run.
 The extraction pipeline reads existing cards and lazily builds missing
 ones with :func:`build_card` — this module is the single source of
@@ -23,6 +23,7 @@ from omegaconf import DictConfig
 from tqdm import tqdm
 
 from aipdf2md.config import load_config, load_env
+from aipdf2md.data_layout import card_path, select_catalogs
 from aipdf2md.json_extractor.prompts import CARD_PROMPT
 from aipdf2md.json_extractor.schema import CatalogCard
 from aipdf2md.log import setup_logging
@@ -119,24 +120,6 @@ def _warn(message: str) -> None:
     logger.warning(message)
 
 
-def card_path(extraction_dir: str | Path, catalog: str) -> Path:
-    """Build the card file path of a catalog.
-
-    Parameters
-    ----------
-    extraction_dir : str | Path
-        Directory holding the extraction outputs.
-    catalog : str
-        Catalog id (pages directory name).
-
-    Returns
-    -------
-    Path
-        ``<extraction_dir>/<catalog>.card.json``.
-    """
-    return Path(extraction_dir) / f"{catalog}.card.json"
-
-
 def list_card_catalogs(
     processed_dir: str | Path,
     extraction_dir: str | Path,
@@ -147,12 +130,13 @@ def list_card_catalogs(
     Parameters
     ----------
     processed_dir : str | Path
-        Directory holding the ``<stem>_pages/`` page directories.
+        Markdown root holding the ``<catalog>/page_NNN.md`` directories.
     extraction_dir : str | Path
-        Directory holding the card files.
+        Root directory of the JSON outputs (one subdirectory per
+        catalog).
     name_filter : str | None
-        Restrict the queue to one catalog name (with or without the
-        ``_pages`` suffix); None selects every catalog.
+        Restrict the queue to one catalog name; None selects every
+        catalog.
 
     Returns
     -------
@@ -160,15 +144,7 @@ def list_card_catalogs(
         Catalog entries with ``name``, ``pages_dir`` and ``card_path``.
     """
     queue = []
-    for pages_dir in sorted(Path(processed_dir).glob("*_pages")):
-        if not pages_dir.is_dir():
-            continue
-        name = pages_dir.name
-        if name_filter is not None and name_filter not in (
-            name,
-            name.removesuffix("_pages"),
-        ):
-            continue
+    for name, pages_dir in select_catalogs(processed_dir, name_filter):
         queue.append(
             {
                 "name": name,
@@ -338,7 +314,7 @@ def build_card(
     Parameters
     ----------
     catalog : str
-        Catalog id (pages directory name); written into the card.
+        Catalog id (Markdown directory name); written into the card.
     pages_dir : str | Path
         Directory with the catalog's page files.
     cfg : DictConfig
@@ -430,8 +406,8 @@ def run(
     Parameters
     ----------
     catalog : str | None, optional
-        Restrict the run to one catalog name (with or without the
-        ``_pages`` suffix). None processes every catalog.
+        Restrict the run to one catalog name. None processes every
+        catalog.
     force : bool, optional
         Rebuild cards that already exist.
     config_path : str | Path | None, optional

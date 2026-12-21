@@ -8,8 +8,9 @@ pdf_parser:                  # PDF -> Markdown stage: `aipdf2md convert` and
                              # group's judge/vlm/input_dir/output_dir/checkpoint
                              # in addition to its own repair.* settings)
   input_dir: ./data/raw      # source PDFs (batch convert + repair source)
-  output_dir: ./data/processed
-                             # converted Markdown (pages directories)
+  output_dir: ./data/processed/markdown
+                             # converted Markdown: one directory per catalog
+                             # (<output_dir>/<catalog>/page_NNN.md)
   checkpoint: data/interim/checkpoints.sqlite
                              # LangGraph run checkpoints (convert + repair)
 
@@ -61,12 +62,14 @@ json_extractor:              # Markdown -> JSON stage: `aipdf2md cards`,
                              # `aipdf2md extract`, `aipdf2md validate`
                              # (validate has no own settings; it reads this
                              # group's input_dir/output_dir)
-  input_dir: ./data/processed
+  input_dir: ./data/processed/markdown
                              # converted Markdown (= pdf_parser.output_dir
                              # by default, but set independently)
-  output_dir: ./data/processed/extraction
-                             # cards + extracted JSONL + audit/failures
-  checkpoint: data/interim/extraction.sqlite
+  output_dir: ./data/processed/json
+                             # per-catalog artifacts:
+                             # <output_dir>/<catalog>/{card.json,
+                             # records.jsonl,pages.jsonl,failures.jsonl}
+  checkpoint: data/interim/json_extractor.sqlite
                              # extract run checkpoints
 
   model: qwen/qwen3-235b-a22b-2507

@@ -82,7 +82,7 @@ class PdfParserConfig:
     """
 
     input_dir: str = "./data/raw"
-    output_dir: str = "./data/processed"
+    output_dir: str = "./data/processed/markdown"
     checkpoint: str = "data/interim/checkpoints.sqlite"
     judge: JudgeConfig = field(default_factory=JudgeConfig)
     vlm: VlmConfig = field(default_factory=VlmConfig)
@@ -113,9 +113,9 @@ class JsonExtractorConfig:
     ``aipdf2md validate``.
     """
 
-    input_dir: str = "./data/processed"
-    output_dir: str = "./data/processed/extraction"
-    checkpoint: str = "data/interim/extraction.sqlite"
+    input_dir: str = "./data/processed/markdown"
+    output_dir: str = "./data/processed/json"
+    checkpoint: str = "data/interim/json_extractor.sqlite"
     model: str = MISSING
     temperature: float = 0.0
     max_tokens: int = 32768

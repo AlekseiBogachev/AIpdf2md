@@ -39,7 +39,7 @@ class SeriesEntry(BaseModel):
 class CatalogCard(BaseModel):
     """Structured facts about one catalog (the "catalog card")."""
 
-    catalog: str = Field(description="Catalog id (pages directory name).")
+    catalog: str = Field(description="Catalog id (Markdown directory name).")
     manufacturer: str | None = Field(
         default=None,
         description="Tool manufacturer brand (e.g. GESAC, TACTIC), "
@@ -183,7 +183,7 @@ class ToolRecord(BaseModel):
         description="Order code, or another unique identifier from the "
         "context (e.g. the row key of a cutting-conditions row)."
     )
-    catalog: str = Field(description="Catalog id (pages directory name).")
+    catalog: str = Field(description="Catalog id (Markdown directory name).")
     page: int = Field(description="1-based catalog page number.")
     source_page_file: str = Field(description="Page file name.")
     table_index: int = Field(

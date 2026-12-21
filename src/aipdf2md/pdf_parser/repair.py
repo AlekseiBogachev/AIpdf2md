@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 from tqdm import tqdm
 
 from aipdf2md.config import HeuristicsConfig, load_config, load_env
+from aipdf2md.data_layout import catalog_pdf_path, select_catalogs
 from aipdf2md.log import setup_logging
 from aipdf2md.pdf_parser.mdtables import analyze_page
 from aipdf2md.pdf_parser.pipeline import truncate_excerpt
@@ -212,12 +213,12 @@ def list_catalogs(
     Parameters
     ----------
     processed_dir : str
-        Directory holding the ``<stem>_pages/`` page directories.
+        Markdown root holding the ``<catalog>/page_NNN.md`` directories.
     raw_dir : str
         Directory holding the source PDFs.
     name_filter : str | None
-        Restrict the queue to one catalog name (with or without the
-        ``_pages`` suffix); None selects every catalog.
+        Restrict the queue to one catalog name; None selects every
+        catalog.
 
     Returns
     -------
@@ -225,18 +226,9 @@ def list_catalogs(
         Catalog entries with ``name``, ``pages_dir`` and ``pdf_path``
         ("" when the source PDF is missing).
     """
-    processed = Path(processed_dir)
     queue = []
-    for pages_dir in sorted(processed.glob("*_pages")):
-        if not pages_dir.is_dir():
-            continue
-        name = pages_dir.name
-        if name_filter is not None and name_filter not in (
-            name,
-            name.removesuffix("_pages"),
-        ):
-            continue
-        pdf_path = Path(raw_dir) / f"{name.removesuffix('_pages')}.pdf"
+    for name, pages_dir in select_catalogs(processed_dir, name_filter):
+        pdf_path = catalog_pdf_path(raw_dir, name)
         queue.append(
             {
                 "name": name,
@@ -425,7 +417,7 @@ def backup_page(page_file: str, backup_root: str, stamp: str) -> Path:
     page_file : str
         The page file about to be overwritten.
     backup_root : str
-        Backup root directory (``paths.repair_backup_dir``).
+        Backup root directory (``pdf_parser.repair.backup_dir``).
     stamp : str
         Timestamp naming this run's backup subdirectory.
 
@@ -912,9 +904,8 @@ def run(
     Parameters
     ----------
     catalog : str | None, optional
-        Restrict the run to one catalog name (with or without the
-        ``_pages`` suffix). None processes every catalog under
-        ``pdf_parser.output_dir``.
+        Restrict the run to one catalog name. None processes every
+        catalog under ``pdf_parser.output_dir``.
     detect_only : bool, optional
         Stop after detection: no confirm/VLM calls, nothing is
         overwritten. The candidate list goes to the report and the log.

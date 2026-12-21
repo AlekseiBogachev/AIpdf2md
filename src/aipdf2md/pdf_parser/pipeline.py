@@ -988,7 +988,8 @@ def run(
         Write each converted page to its own Markdown file instead of
         appending all pages to one output file. ``output_file`` then
         names the pages directory in single-file mode; batch mode writes
-        to ``<pdf_parser.output_dir>/<stem>_pages/``. Fresh runs overwrite
+        to ``<pdf_parser.output_dir>/<stem>/`` (one directory per
+        catalog). Fresh runs overwrite
         the pages of the converted range and never delete other files.
 
     Returns

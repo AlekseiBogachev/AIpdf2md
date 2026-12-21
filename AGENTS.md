@@ -30,10 +30,11 @@ will feed a technologist's assistant agent. There are no tests and no CI yet.
   - `pipeline.py` — extraction workflow (`aipdf2md extract`): LangGraph
     `StateGraph` (per-table-chunk LLM extraction, card backfill, page
     merges, idempotent JSONL block writes) checkpointed with `SqliteSaver`
-    into `json_extractor.checkpoint`, resumable via `--resume`.
+    into `json_extractor.checkpoint` (default
+    `data/interim/json_extractor.sqlite`), resumable via `--resume`.
   - `cards.py` — catalog cards (`aipdf2md cards`): per-catalog structured
     context (manufacturer, series map, units legend), written to
-    `<json_extractor.output_dir>/<catalog>.card.json`.
+    `<json_extractor.output_dir>/<catalog>/card.json`.
   - `schema.py` — pydantic schemas (`CatalogCard`, `TableExtraction`,
     `ToolRecord`).
   - `normalize.py` — deterministic raw-cell → typed-value normalization.
@@ -41,6 +42,11 @@ will feed a technologist's assistant agent. There are no tests and no CI yet.
     cross-record and coverage checks, exit-code gate for DB loads.
   - `prompts.py` — the stage's LLM prompts (English only).
 - `src/aipdf2md/config.py` — `config.yaml` loading (omegaconf, dataclass schema validation).
+- `src/aipdf2md/data_layout.py` — path rules of the `data/` layout shared
+  by all stages: catalog discovery (immediate subdirectories of the
+  Markdown root), JSON artifact paths (`<json_dir>/<catalog>/card.json`,
+  `records.jsonl`, `pages.jsonl`, `failures.jsonl`) and the source PDF
+  path. A catalog id is the source PDF stem everywhere.
 - `src/aipdf2md/log.py` — logging setup (module `logging`, files under `logs/`)
   and per-page CSV statistics (`logs/conversion_stats.csv`).
 - `src/aipdf2md/progress.py` — shared tqdm queue+page progress bars
@@ -101,7 +107,7 @@ will feed a technologist's assistant agent. There are no tests and no CI yet.
 
 ## Layout
 
-- `data/` — data processed by the workflow (gitignored `*`): `data/raw/` — source PDFs (Russian STRATEC tooling catalogs), `data/interim/` — intermediate temp files the workflow may create during processing, `data/processed/` — final Markdown output. `logs/` is also gitignored.
+- `data/` — data processed by the workflow (gitignored `*`): `data/raw/` — source PDFs (Russian STRATEC tooling catalogs), `data/interim/` — checkpoints (`checkpoints.sqlite`, `json_extractor.sqlite`) and `repair_backup/<timestamp>/<catalog>/` backups, `data/processed/markdown/<catalog>/page_NNN.md` — converted pages, `data/processed/json/<catalog>/` — `card.json`, `records.jsonl`, `pages.jsonl`, `failures.jsonl`. `logs/` is also gitignored. See README "Data layout".
 - Source PDFs can have very complex layouts (tables, images) and corrupted text layers — don't assume plain text extraction works.
 - `tmp/` — temporary files and drafts that will NEVER be added to the repo. Do NOT inspect its contents or make notes about files from it unless the user explicitly asks.
 - `notebooks/` — for Jupyter experiments (jupyterlab is a dev dependency).
