@@ -9,10 +9,17 @@ per-page block writes; failed LLM calls land in
 ``<json_extractor.output_dir>/<catalog>/failures.jsonl``
 (``--retry-failed`` reprocesses exactly those pages); a per-page audit
 trail goes to ``<json_extractor.output_dir>/<catalog>/pages.jsonl`` for
-the coverage cross-check of ``aipdf2md validate``. The graph is
+the coverage cross-check of ``aipdf2md validate``.
+
+Pages of a catalog are independent and extracted in parallel: each page
+is a LangChain ``Runnable`` executed through
+``Runnable.batch_as_completed`` with
+``max_concurrency = json_extractor.extract.concurrency``. Workers never
+write files; the main thread consumes completed pages and persists each
+page's block (single writer for the JSONL files). The graph is
 checkpointed with ``SqliteSaver`` into ``json_extractor.checkpoint``
 (thread ids carry the ``extract-`` prefix), resumable with
-``--resume``.
+``--resume``; checkpoint granularity is one catalog.
 """
 
 import hashlib
@@ -23,6 +30,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TypedDict
 
+from langchain_core.runnables import RunnableLambda
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
@@ -70,13 +78,15 @@ _PAGE_FILE_RE = re.compile(r"page_(\d+)\.md$")
 _BARS: StageBars | None = None
 
 
-def _sync_bars(state: "ExtractState") -> None:
+def _sync_bars(state: "ExtractState", item_done: int = 0) -> None:
     """Update the progress bars from the pipeline state.
 
     Parameters
     ----------
     state : ExtractState
         The current pipeline state.
+    item_done : int, optional
+        Number of pages finished in the current catalog.
     """
     if _BARS is None or not state["catalogs"]:
         return
@@ -85,7 +95,7 @@ def _sync_bars(state: "ExtractState") -> None:
         queue_total=len(state["catalogs"]),
         queue_done=state["catalog_idx"],
         item_total=len(state["pages"]),
-        item_done=state["page_idx"],
+        item_done=item_done,
         item_desc=state["catalogs"][idx]["name"][:40],
     )
 
@@ -128,28 +138,6 @@ class ExtractState(TypedDict):
         The current catalog card (``CatalogCard.model_dump()``).
     pages : list[int]
         Page numbers to process in the current catalog.
-    page_idx : int
-        Index of the page being processed.
-    blocks : list[dict]
-        Table chunks of the current page (see ``build_chunks``).
-    block_idx : int
-        Index of the chunk being processed.
-    extraction : dict | None
-        The current chunk's ``TableExtraction.model_dump()``.
-    page_series : list[str]
-        Card series codes found on the current page.
-    page_context : str
-        The page's text context (tables removed, truncated).
-    page_records : list[dict]
-        Records accumulated for the current page.
-    page_materials : list[str]
-        Material-group labels found on the current page.
-    page_conditions : list[dict]
-        ``series`` + text summaries of the page's conditions tables.
-    page_failures : list[dict]
-        Failed chunk entries of the current page.
-    page_table_kinds : list[dict]
-        Per-table audit entries of the current page.
     counts : dict
         Run-wide record counts per record kind.
     outcomes : list[str]
@@ -170,17 +158,6 @@ class ExtractState(TypedDict):
     catalog_idx: int
     card: dict
     pages: list[int]
-    page_idx: int
-    blocks: list[dict]
-    block_idx: int
-    extraction: dict | None
-    page_series: list[str]
-    page_context: str
-    page_records: list[dict]
-    page_materials: list[str]
-    page_conditions: list[dict]
-    page_failures: list[dict]
-    page_table_kinds: list[dict]
     counts: dict
     outcomes: list[str]
     catalog_filter: str | None
@@ -845,27 +822,419 @@ def extract_chunk(prompt: str, cfg: DictConfig) -> TableExtraction:
     return llm.invoke(prompt)
 
 
-def audit_line(state: ExtractState) -> dict:
-    """Build the current page's audit entry.
+def scan_page(
+    page: int,
+    catalog: dict,
+    card: CatalogCard,
+    cfg: DictConfig,
+) -> dict:
+    """Parse one page into extraction chunks and context.
 
     Parameters
     ----------
-    state : ExtractState
-        The current state.
+    page : int
+        1-based page number.
+    catalog : dict
+        The catalog queue entry.
+    card : CatalogCard
+        The catalog card.
+    cfg : DictConfig
+        The configuration.
+
+    Returns
+    -------
+    dict
+        ``page``, ``page_file_name``, ``page_text``, ``blocks``,
+        ``page_context`` and ``page_series``.
+    """
+    page_file = page_file_for(catalog["pages_dir"], page)
+    page_text = page_file.read_text(encoding="utf-8")
+    return {
+        "page": page,
+        "page_file_name": page_file.name,
+        "page_text": page_text,
+        "blocks": build_chunks(
+            page_text, int(cfg.json_extractor.extract.max_rows_per_call)
+        ),
+        "page_context": truncate_excerpt(
+            strip_tables(page_text),
+            int(cfg.json_extractor.extract.max_context_chars),
+        ),
+        "page_series": match_series(card, page_text),
+    }
+
+
+def build_block_prompt(
+    block: dict,
+    *,
+    scan: dict,
+    catalog: dict,
+    slice_json: str,
+    cfg: DictConfig,
+) -> str:
+    """Compose the prompt for one chunk (table or page fallback).
+
+    Parameters
+    ----------
+    block : dict
+        The chunk (see ``build_chunks``).
+    scan : dict
+        The page scan (see ``scan_page``).
+    catalog : dict
+        The catalog queue entry.
+    slice_json : str
+        The card slice as JSON.
+    cfg : DictConfig
+        The configuration.
+
+    Returns
+    -------
+    str
+        The prompt.
+    """
+    if block["broken"]:
+        return build_fallback_prompt(
+            scan["page_text"],
+            catalog=catalog["name"],
+            page=scan["page"],
+            page_file_name=scan["page_file_name"],
+            slice_json=slice_json,
+            max_chars=int(cfg.json_extractor.extract.max_context_chars),
+        )
+    return build_table_prompt(
+        block,
+        catalog=catalog["name"],
+        page=scan["page"],
+        page_file_name=scan["page_file_name"],
+        page_context=scan["page_context"],
+        slice_json=slice_json,
+    )
+
+
+def extract_block(
+    block: dict,
+    *,
+    scan: dict,
+    catalog: dict,
+    slice_json: str,
+    cfg: DictConfig,
+) -> tuple[TableExtraction | None, dict | None]:
+    """Run one table chunk through the LLM (catch-and-continue).
+
+    Parameters
+    ----------
+    block : dict
+        The chunk (see ``build_chunks``).
+    scan : dict
+        The page scan (see ``scan_page``).
+    catalog : dict
+        The catalog queue entry.
+    slice_json : str
+        The card slice as JSON.
+    cfg : DictConfig
+        The configuration.
+
+    Returns
+    -------
+    tuple[TableExtraction | None, dict | None]
+        The extraction, or None plus a ``failures.jsonl`` entry on any
+        LLM failure.
+    """
+    page = scan["page"]
+    prompt = build_block_prompt(
+        block, scan=scan, catalog=catalog, slice_json=slice_json, cfg=cfg
+    )
+    logger.debug("extract prompt for page %d:\n%s", page, prompt)
+    try:
+        return extract_chunk(prompt, cfg), None
+    except Exception as exc:  # noqa: BLE001 - catch-and-continue
+        logger.exception("extract call failed for page %d", page)
+        failure = {
+            "page": page,
+            "table_index": block["table_index"],
+            "chunk_index": block["chunk_index"],
+            "error": str(exc),
+            "failed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        _warn(
+            f"{catalog['name']} page {page} table "
+            f"#{block['table_index']} — extraction failed ({exc}); "
+            "reprocess with --retry-failed"
+        )
+        return None, failure
+
+
+def assemble_block(
+    extraction: TableExtraction,
+    block: dict,
+    *,
+    scan: dict,
+    catalog: dict,
+    card: CatalogCard,
+) -> tuple[list[dict], list[str], list[dict]]:
+    """Assemble typed records from one extraction.
+
+    Parameters
+    ----------
+    extraction : TableExtraction
+        The LLM's table extraction.
+    block : dict
+        The chunk (see ``build_chunks``).
+    scan : dict
+        The page scan (see ``scan_page``).
+    catalog : dict
+        The catalog queue entry.
+    card : CatalogCard
+        The catalog card (series backfill source).
+
+    Returns
+    -------
+    tuple[list[dict], list[str], list[dict]]
+        Serialized records, extraction material labels and
+        cutting-conditions summary entries of this chunk.
+    """
+    manufacturer = (
+        card.manufacturer
+        or manufacturer_from_name(catalog["name"])
+        or "unknown"
+    )
+    records = records_from_extraction(
+        extraction,
+        catalog=catalog["name"],
+        page=scan["page"],
+        page_file_name=scan["page_file_name"],
+        table_index=block["table_index"],
+        row_offset=block["row_offset"],
+        card=card,
+        page_series=scan["page_series"],
+        page_text=scan["page_text"],
+        manufacturer=manufacturer,
+    )
+    logger.info(
+        "page %d table #%d (%s): %d record(s)",
+        scan["page"],
+        block["table_index"],
+        extraction.table_kind,
+        len(records),
+    )
+    conditions: list[dict] = []
+    if extraction.table_kind == "cutting_conditions":
+        summary = summarize_conditions(extraction)
+        if summary:
+            conditions.append({"series": extraction.series, "text": summary})
+    return (
+        [r.model_dump() for r in records],
+        list(extraction.material_groups or []),
+        conditions,
+    )
+
+
+def extract_page_blocks(
+    scan: dict,
+    *,
+    catalog: dict,
+    card: CatalogCard,
+    cfg: DictConfig,
+) -> dict:
+    """Extract all chunks of a scanned page sequentially.
+
+    Parameters
+    ----------
+    scan : dict
+        The page scan (see ``scan_page``).
+    catalog : dict
+        The catalog queue entry.
+    card : CatalogCard
+        The catalog card.
+    cfg : DictConfig
+        The configuration.
+
+    Returns
+    -------
+    dict
+        ``records``, ``materials``, ``conditions``, ``failures`` and
+        ``table_kinds`` (per-table audit entries).
+    """
+    slice_json = json.dumps(
+        card_slice(card, scan["page_text"]), ensure_ascii=False
+    )
+    records: list[dict] = []
+    materials: list[str] = []
+    conditions: list[dict] = []
+    failures: list[dict] = []
+    table_kinds: list[dict] = []
+    for block in scan["blocks"]:
+        extraction, failure = extract_block(
+            block, scan=scan, catalog=catalog, slice_json=slice_json, cfg=cfg
+        )
+        if extraction is None:
+            table_kinds.append(
+                {"index": block["table_index"], "kind": "failed"}
+            )
+            if failure is not None:
+                failures.append(failure)
+            continue
+        table_kinds.append(
+            {"index": block["table_index"], "kind": extraction.table_kind}
+        )
+        block_records, block_materials, block_conditions = assemble_block(
+            extraction, block, scan=scan, catalog=catalog, card=card
+        )
+        records.extend(block_records)
+        if block_materials:
+            materials = sorted({*materials, *block_materials})
+        conditions.extend(block_conditions)
+    return {
+        "records": records,
+        "materials": materials,
+        "conditions": conditions,
+        "failures": failures,
+        "table_kinds": table_kinds,
+    }
+
+
+def merge_page_context(
+    records: list[dict],
+    materials: list[str],
+    conditions: list[dict],
+) -> list[dict]:
+    """Merge page-level context into tool records.
+
+    Parameters
+    ----------
+    records : list[dict]
+        The page's records (model dumps).
+    materials : list[str]
+        Material-group labels found on the page.
+    conditions : list[dict]
+        ``series`` + text summaries of the page's conditions tables.
+
+    Returns
+    -------
+    list[dict]
+        Copies of the records with page-level ``workpiece_materials``
+        and ``cutting_conditions`` filled where still null.
+    """
+    merged = [dict(r) for r in records]
+    for record in merged:
+        if (
+            record["record_kind"] == "tool"
+            and record["workpiece_materials"] is None
+            and materials
+        ):
+            record["workpiece_materials"] = materials
+        if (
+            record["record_kind"] == "tool"
+            and record["cutting_conditions"] is None
+            and conditions
+        ):
+            matched = [
+                c
+                for c in conditions
+                if c["series"] is None or c["series"] == record["series"]
+            ]
+            if matched:
+                record["cutting_conditions"] = matched[0]["text"]
+    return merged
+
+
+def process_page(task: dict) -> dict:
+    """Process one page end-to-end without touching output files.
+
+    This is the per-page worker runnable executed in parallel by the
+    ``process_pages`` node.
+
+    Parameters
+    ----------
+    task : dict
+        ``catalog`` (queue entry), ``card`` (card dict) and ``page``.
+
+    Returns
+    -------
+    dict
+        ``page``, ``records``, ``failures`` and ``tables`` (per-table
+        audit entries).
+    """
+    cfg = _cfg()
+    catalog = task["catalog"]
+    card = CatalogCard.model_validate(task["card"])
+    scan = scan_page(task["page"], catalog, card, cfg)
+    extracted = extract_page_blocks(scan, catalog=catalog, card=card, cfg=cfg)
+    records = merge_page_context(
+        extracted["records"],
+        extracted["materials"],
+        extracted["conditions"],
+    )
+    return {
+        "page": scan["page"],
+        "records": records,
+        "failures": extracted["failures"],
+        "tables": extracted["table_kinds"],
+    }
+
+
+def audit_line(
+    page: int,
+    tables: list[dict],
+    records: int,
+    failed_chunks: int,
+) -> dict:
+    """Build one page's audit entry.
+
+    Parameters
+    ----------
+    page : int
+        Page number.
+    tables : list[dict]
+        Per-table audit entries of the page.
+    records : int
+        Number of records written for the page.
+    failed_chunks : int
+        Number of failed chunks of the page.
 
     Returns
     -------
     dict
         The audit line for the catalog's ``pages.jsonl``.
     """
-    page = state["pages"][state["page_idx"]]
     return {
         "page": page,
-        "tables": state["page_table_kinds"],
-        "records": len(state["page_records"]),
-        "failed_chunks": len(state["page_failures"]),
+        "tables": tables,
+        "records": records,
+        "failed_chunks": failed_chunks,
         "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
+
+
+def write_page_result(catalog: dict, result: dict) -> None:
+    """Write one completed page's JSONL blocks (main-thread writer).
+
+    ``replace_page_lines`` is a read-modify-write of a whole JSONL file,
+    so all writes go through the main thread; per-page replacement
+    makes them idempotent and order-independent.
+
+    Parameters
+    ----------
+    catalog : dict
+        The catalog queue entry.
+    result : dict
+        A page result (see ``process_page``).
+    """
+    page = result["page"]
+    replace_page_lines(catalog["jsonl_path"], page, result["records"])
+    replace_page_lines(catalog["failures_path"], page, result["failures"])
+    replace_page_lines(
+        catalog["audit_path"],
+        page,
+        [
+            audit_line(
+                page,
+                result["tables"],
+                len(result["records"]),
+                len(result["failures"]),
+            )
+        ],
+    )
 
 
 def build_report(state: ExtractState) -> str:
@@ -984,11 +1353,20 @@ def _node_init_pages(state: ExtractState) -> dict:
         _narrate(
             f"{catalog['name']} — {len(pages)} table-bearing page(s) to extract"
         )
-    return {"pages": pages, "page_idx": 0}
+    return {"pages": pages}
 
 
-def _node_scan(state: ExtractState) -> dict:
-    """Parse the current page into extraction chunks and context.
+def _node_process_pages(state: ExtractState) -> dict:
+    """Extract the current catalog's pages in parallel.
+
+    Each page is one LangChain ``Runnable`` run; ``batch_as_completed``
+    yields results in completion order, and the main thread writes each
+    completed page's block and advances the progress bar. Pages are
+    sequential inside a page (chunks), parallel across pages, bounded by
+    ``json_extractor.extract.concurrency``. An exception escaping a page
+    worker becomes a page failure entry (``table_index``/``chunk_index``
+    ``-1``) so the run continues and ``--retry-failed`` reprocesses the
+    page.
 
     Parameters
     ----------
@@ -998,221 +1376,62 @@ def _node_scan(state: ExtractState) -> dict:
     Returns
     -------
     dict
-        ``blocks``, ``page_context``, ``page_series`` and the reset
-        per-page accumulators.
+        Updated ``counts``.
     """
     cfg = _cfg()
     catalog = state["catalogs"][state["catalog_idx"]]
-    page = state["pages"][state["page_idx"]]
-    page_file = page_file_for(catalog["pages_dir"], page)
-    page_text = page_file.read_text(encoding="utf-8")
-    card = CatalogCard.model_validate(state["card"])
-    return {
-        "blocks": build_chunks(
-            page_text, int(cfg.json_extractor.extract.max_rows_per_call)
-        ),
-        "block_idx": 0,
-        "extraction": None,
-        "page_context": truncate_excerpt(
-            strip_tables(page_text),
-            int(cfg.json_extractor.extract.max_context_chars),
-        ),
-        "page_series": match_series(card, page_text),
-        "page_records": [],
-        "page_materials": [],
-        "page_conditions": [],
-        "page_failures": [],
-        "page_table_kinds": [],
-    }
-
-
-def _node_extract(state: ExtractState) -> dict:
-    """Extract one table chunk with the LLM.
-
-    Parameters
-    ----------
-    state : ExtractState
-        The current state.
-
-    Returns
-    -------
-    dict
-        The ``extraction`` dict, or None plus a ``page_failures`` entry
-        on any LLM failure (catch-and-continue).
-    """
-    cfg = _cfg()
-    catalog = state["catalogs"][state["catalog_idx"]]
-    page = state["pages"][state["page_idx"]]
-    page_file = page_file_for(catalog["pages_dir"], page)
-    page_text = page_file.read_text(encoding="utf-8")
-    block = state["blocks"][state["block_idx"]]
-    slice_json = json.dumps(
-        card_slice(CatalogCard.model_validate(state["card"]), page_text),
-        ensure_ascii=False,
-    )
-    if block["broken"]:
-        prompt = build_fallback_prompt(
-            page_text,
-            catalog=catalog["name"],
-            page=page,
-            page_file_name=page_file.name,
-            slice_json=slice_json,
-            max_chars=int(cfg.json_extractor.extract.max_context_chars),
-        )
-    else:
-        prompt = build_table_prompt(
-            block,
-            catalog=catalog["name"],
-            page=page,
-            page_file_name=page_file.name,
-            page_context=state["page_context"],
-            slice_json=slice_json,
-        )
-    logger.debug("extract prompt for page %d:\n%s", page, prompt)
-    try:
-        extraction = extract_chunk(prompt, cfg)
-    except Exception as exc:  # noqa: BLE001 - catch-and-continue
-        logger.exception("extract call failed for page %d", page)
-        failure = {
-            "page": page,
-            "table_index": block["table_index"],
-            "chunk_index": block["chunk_index"],
-            "error": str(exc),
-            "failed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        }
-        _warn(
-            f"{catalog['name']} page {page} table "
-            f"#{block['table_index']} — extraction failed ({exc}); "
-            "reprocess with --retry-failed"
-        )
-        return {
-            "extraction": None,
-            "page_failures": [*state["page_failures"], failure],
-        }
-    return {"extraction": extraction.model_dump()}
-
-
-def _node_assemble(state: ExtractState) -> dict:
-    """Assemble typed records from the current extraction.
-
-    Parameters
-    ----------
-    state : ExtractState
-        The current state.
-
-    Returns
-    -------
-    dict
-        Updated per-page accumulators and the advanced ``block_idx``.
-    """
-    catalog = state["catalogs"][state["catalog_idx"]]
-    page = state["pages"][state["page_idx"]]
-    page_file = page_file_for(catalog["pages_dir"], page)
-    block = state["blocks"][state["block_idx"]]
-    update: dict = {"block_idx": state["block_idx"] + 1}
-    if state["extraction"] is None:
-        update["page_table_kinds"] = [
-            *state["page_table_kinds"],
-            {"index": block["table_index"], "kind": "failed"},
-        ]
-        return update
-    extraction = TableExtraction.model_validate(state["extraction"])
-    update["page_table_kinds"] = [
-        *state["page_table_kinds"],
-        {"index": block["table_index"], "kind": extraction.table_kind},
-    ]
-    card = CatalogCard.model_validate(state["card"])
-    manufacturer = (
-        card.manufacturer
-        or manufacturer_from_name(catalog["name"])
-        or "unknown"
-    )
-    records = records_from_extraction(
-        extraction,
-        catalog=catalog["name"],
-        page=page,
-        page_file_name=page_file.name,
-        table_index=block["table_index"],
-        row_offset=block["row_offset"],
-        card=card,
-        page_series=state["page_series"],
-        page_text=page_file.read_text(encoding="utf-8"),
-        manufacturer=manufacturer,
-    )
-    update["page_records"] = [
-        *state["page_records"],
-        *(r.model_dump() for r in records),
-    ]
-    if extraction.material_groups:
-        update["page_materials"] = sorted(
-            {*state["page_materials"], *extraction.material_groups}
-        )
-    if extraction.table_kind == "cutting_conditions":
-        summary = summarize_conditions(extraction)
-        if summary:
-            update["page_conditions"] = [
-                *state["page_conditions"],
-                {"series": extraction.series, "text": summary},
-            ]
-    logger.info(
-        "page %d table #%d (%s): %d record(s)",
-        page,
-        block["table_index"],
-        extraction.table_kind,
-        len(records),
-    )
-    return update
-
-
-def _node_write_page(state: ExtractState) -> dict:
-    """Merge page-level context and write the page's JSONL block.
-
-    Parameters
-    ----------
-    state : ExtractState
-        The current state.
-
-    Returns
-    -------
-    dict
-        Updated ``counts`` and the advanced ``page_idx``.
-    """
-    catalog = state["catalogs"][state["catalog_idx"]]
-    page = state["pages"][state["page_idx"]]
-    records = [dict(r) for r in state["page_records"]]
-    for record in records:
-        if (
-            record["record_kind"] == "tool"
-            and record["workpiece_materials"] is None
-            and state["page_materials"]
-        ):
-            record["workpiece_materials"] = state["page_materials"]
-        if (
-            record["record_kind"] == "tool"
-            and record["cutting_conditions"] is None
-            and state["page_conditions"]
-        ):
-            matched = [
-                c
-                for c in state["page_conditions"]
-                if c["series"] is None or c["series"] == record["series"]
-            ]
-            if matched:
-                record["cutting_conditions"] = matched[0]["text"]
-    replace_page_lines(catalog["jsonl_path"], page, records)
-    replace_page_lines(catalog["failures_path"], page, state["page_failures"])
-    replace_page_lines(catalog["audit_path"], page, [audit_line(state)])
+    pages = state["pages"]
+    concurrency = max(1, int(cfg.json_extractor.extract.concurrency))
     counts = dict(state["counts"])
-    for record in records:
-        kind = record["record_kind"]
-        counts[kind] = counts.get(kind, 0) + 1
-    _narrate(
-        f"{catalog['name']} page {page} — {len(records)} record(s), "
-        f"{len(state['page_failures'])} failed chunk(s)"
+    page_work = RunnableLambda(process_page).with_config(
+        run_name="extract_page"
     )
-    update = {"counts": counts, "page_idx": state["page_idx"] + 1}
-    _sync_bars({**state, **update})
-    return update
+    tasks = [
+        {"catalog": catalog, "card": state["card"], "page": page}
+        for page in pages
+    ]
+    done = 0
+    _sync_bars(state, item_done=done)
+    for idx, result in page_work.batch_as_completed(
+        tasks,
+        config={"max_concurrency": concurrency},
+        return_exceptions=True,
+    ):
+        page = pages[idx]
+        if isinstance(result, Exception):
+            logger.exception("page %d worker crashed", page, exc_info=result)
+            _warn(
+                f"{catalog['name']} page {page} — page worker failed "
+                f"({result}); reprocess with --retry-failed"
+            )
+            result = {
+                "page": page,
+                "records": [],
+                "failures": [
+                    {
+                        "page": page,
+                        "table_index": -1,
+                        "chunk_index": -1,
+                        "error": str(result),
+                        "failed_at": datetime.now().strftime(
+                            "%Y-%m-%d %H:%M:%S"
+                        ),
+                    }
+                ],
+                "tables": [],
+            }
+        write_page_result(catalog, result)
+        for record in result["records"]:
+            kind = record["record_kind"]
+            counts[kind] = counts.get(kind, 0) + 1
+        _narrate(
+            f"{catalog['name']} page {page} — "
+            f"{len(result['records'])} record(s), "
+            f"{len(result['failures'])} failed chunk(s)"
+        )
+        done += 1
+        _sync_bars(state, item_done=done)
+    return {"counts": counts}
 
 
 def _node_next_catalog(state: ExtractState) -> dict:
@@ -1239,7 +1458,7 @@ def _node_next_catalog(state: ExtractState) -> dict:
         "outcomes": outcomes,
         "catalog_idx": state["catalog_idx"] + 1,
     }
-    _sync_bars({**state, **update})
+    _sync_bars({**state, **update}, item_done=len(state["pages"]))
     return update
 
 
@@ -1276,24 +1495,7 @@ def _route_after_init(state: ExtractState) -> str:
 
 def _route_after_init_pages(state: ExtractState) -> str:
     """Route from ``init_pages``: skip catalogs without pages."""
-    return "scan" if state["pages"] else "next_catalog"
-
-
-def _route_after_scan(state: ExtractState) -> str:
-    """Route from ``scan``: pages without chunks go straight to write."""
-    return "extract" if state["blocks"] else "write_page"
-
-
-def _route_after_assemble(state: ExtractState) -> str:
-    """Route from ``assemble``: more chunks, or write the page."""
-    return (
-        "extract" if state["block_idx"] < len(state["blocks"]) else "write_page"
-    )
-
-
-def _route_after_write_page(state: ExtractState) -> str:
-    """Route from ``write_page``: more pages, or the next catalog."""
-    return "scan" if state["page_idx"] < len(state["pages"]) else "next_catalog"
+    return "process_pages" if state["pages"] else "next_catalog"
 
 
 def _route_after_next_catalog(state: ExtractState) -> str:
@@ -1328,10 +1530,7 @@ def build_extract(checkpointer=None):
     builder.add_node("init_queue", _node_init_queue)
     builder.add_node("load_card", _node_load_card)
     builder.add_node("init_pages", _node_init_pages)
-    builder.add_node("scan", _node_scan)
-    builder.add_node("extract", _node_extract)
-    builder.add_node("assemble", _node_assemble)
-    builder.add_node("write_page", _node_write_page)
+    builder.add_node("process_pages", _node_process_pages)
     builder.add_node("next_catalog", _node_next_catalog)
     builder.add_node("finalize", _node_finalize)
 
@@ -1345,24 +1544,9 @@ def build_extract(checkpointer=None):
     builder.add_conditional_edges(
         "init_pages",
         _route_after_init_pages,
-        {"scan": "scan", "next_catalog": "next_catalog"},
+        {"process_pages": "process_pages", "next_catalog": "next_catalog"},
     )
-    builder.add_conditional_edges(
-        "scan",
-        _route_after_scan,
-        {"extract": "extract", "write_page": "write_page"},
-    )
-    builder.add_edge("extract", "assemble")
-    builder.add_conditional_edges(
-        "assemble",
-        _route_after_assemble,
-        {"extract": "extract", "write_page": "write_page"},
-    )
-    builder.add_conditional_edges(
-        "write_page",
-        _route_after_write_page,
-        {"scan": "scan", "next_catalog": "next_catalog"},
-    )
+    builder.add_edge("process_pages", "next_catalog")
     builder.add_conditional_edges(
         "next_catalog",
         _route_after_next_catalog,
@@ -1454,17 +1638,6 @@ def run(
         "catalog_idx": 0,
         "card": {},
         "pages": [],
-        "page_idx": 0,
-        "blocks": [],
-        "block_idx": 0,
-        "extraction": None,
-        "page_series": [],
-        "page_context": "",
-        "page_records": [],
-        "page_materials": [],
-        "page_conditions": [],
-        "page_failures": [],
-        "page_table_kinds": [],
         "counts": {},
         "outcomes": [],
         "catalog_filter": catalog,

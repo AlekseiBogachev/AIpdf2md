@@ -28,10 +28,14 @@ will feed a technologist's assistant agent. There are no tests and no CI yet.
   - `prompts.py` — the stage's LLM/VLM prompts (English only).
 - `src/aipdf2md/json_extractor/` — the Markdown → JSON extraction stage package:
   - `pipeline.py` — extraction workflow (`aipdf2md extract`): LangGraph
-    `StateGraph` (per-table-chunk LLM extraction, card backfill, page
-    merges, idempotent JSONL block writes) checkpointed with `SqliteSaver`
-    into `json_extractor.checkpoint` (default
-    `data/interim/json_extractor.sqlite`), resumable via `--resume`.
+    `StateGraph` (per-page LangChain `Runnable` batch with bounded
+    concurrency via `Runnable.batch_as_completed` /
+    `extract.concurrency`, per-table-chunk LLM calls sequential inside a
+    page, card backfill, page merges, single-writer idempotent JSONL
+    block writes) checkpointed with `SqliteSaver` into
+    `json_extractor.checkpoint` (default
+    `data/interim/json_extractor.sqlite`), resumable via `--resume`
+    (checkpoint granularity: one catalog).
   - `cards.py` — catalog cards (`aipdf2md cards`): per-catalog structured
     context (manufacturer, series map, units legend), written to
     `<json_extractor.output_dir>/<catalog>/card.json`.

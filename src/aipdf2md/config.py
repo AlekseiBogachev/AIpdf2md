@@ -99,10 +99,11 @@ class CardsConfig:
 
 @dataclass
 class ExtractParamsConfig:
-    """Per-table extraction settings (chunking and page context)."""
+    """Per-table extraction settings (chunking, context, parallelism)."""
 
     max_rows_per_call: int = 60
     max_context_chars: int = 12000
+    concurrency: int = 1
 
 
 @dataclass

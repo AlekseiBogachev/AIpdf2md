@@ -164,7 +164,7 @@ reused as a building block of a larger multi-agent system.
 | `aipdf2md.pdf_parser.tools` | LangChain `@tool` functions used by the pipeline; importable for multi-agent systems. |
 | `aipdf2md.pdf_parser.prompts` | LLM/VLM/judge prompts of the PDF → Markdown stage (English only). |
 | `aipdf2md.json_extractor.cards` | Catalog cards: per-catalog structured context (`aipdf2md cards`), reviewable before extraction. |
-| `aipdf2md.json_extractor.pipeline` | LangGraph extraction pipeline (`aipdf2md extract`): per-table-chunk LLM extraction, card backfill, page merges, idempotent JSONL block writes, checkpointed resume. |
+| `aipdf2md.json_extractor.pipeline` | LangGraph extraction pipeline (`aipdf2md extract`): parallel per-page LLM extraction (LangChain `batch_as_completed`, bounded concurrency), card backfill, page merges, single-writer idempotent JSONL block writes, checkpointed resume per catalog. |
 | `aipdf2md.json_extractor.schema` | Pydantic schemas of the extraction stage (`CatalogCard`, `TableExtraction`, `ToolRecord`). |
 | `aipdf2md.json_extractor.normalize` | Deterministic raw-cell → typed-value normalization (decimal commas, ranges, verbatim strings). |
 | `aipdf2md.json_extractor.validate` | Output validation (`aipdf2md validate`): schema, cross-record and coverage checks, exit-code gate. |
@@ -389,16 +389,53 @@ structured-output call per table (chunked into row ranges of
 ```mermaid
 flowchart TD
     START --> CARD[load_card: card file or lazy build]
-    CARD --> SCAN[scan: mdtables parses page into table chunks]
-    SCAN --> EXTRACT[extract: LLM per table chunk]
-    EXTRACT -->|call failure| FAIL[(failures.jsonl)]
-    EXTRACT --> ASSEMBLE[assemble: type values, card backfill, ids]
-    ASSEMBLE -->|more chunks| EXTRACT
-    ASSEMBLE --> WRITE[write_page: idempotent JSONL block + audit]
-    WRITE -->|more pages| SCAN
-    WRITE --> NEXTC[next_catalog] -->|more catalogs| CARD
+    CARD --> INIT[init_pages: table-bearing pages of the catalog]
+    INIT -->|pages| PROCESS["process_pages: pages in parallel (extract.concurrency)<br/>per page: scan → LLM per table chunk → assemble"]
+    PROCESS -->|page finished| WRITE[write_page: idempotent JSONL block + audit]
+    WRITE --> PROCESS
+    PROCESS -->|call failure| FAIL[(failures.jsonl)]
+    INIT -->|no pages| NEXTC[next_catalog]
+    PROCESS --> NEXTC
+    NEXTC -->|more catalogs| CARD
     NEXTC --> FIN[finalize: report] --> END
 ```
+
+### Parallel page extraction
+
+Pages of a catalog are independent, and extraction is I/O-bound (the
+process idles at ~0.1% CPU while waiting for LLM responses), so pages are
+processed in parallel:
+
+- `json_extractor.extract.concurrency` bounds how many table-bearing
+  pages are in flight at once (`1` = sequential; the shipped config uses
+  `6`). Chunks inside one page stay sequential, so a very long table is
+  still one chain of calls; throughput scales across pages.
+- Each page is a LangChain `Runnable` executed through
+  `Runnable.batch_as_completed` with `max_concurrency` in the run config —
+  results arrive in completion order, and every page is a separate
+  LangChain run (visible in LangSmith traces when tracing is enabled).
+- Workers never write files. The main thread consumes completed pages as
+  they arrive and writes each page's block to `records.jsonl`,
+  `failures.jsonl` and `pages.jsonl` (`replace_page_lines`, idempotent
+  per-page replacement, order-independent), so finished pages are on disk
+  immediately. Exactly one writer per JSONL file is guaranteed.
+- A chunk-level LLM failure keeps the catch-and-continue policy (failure
+  entry in `failures.jsonl`, `--retry-failed` reprocesses the page). An
+  unexpected exception escaping a page worker is logged and recorded as a
+  page failure entry (`table_index: -1, chunk_index: -1`); the run
+  continues and `--retry-failed` picks the page up.
+- Checkpoints are written at graph-node boundaries, so the granularity is
+  one catalog: a run interrupted mid-catalog re-runs that catalog's pages
+  on `--resume` (idempotent block writes prevent duplicates; the cost is
+  repeated LLM calls for the pages finished after the last checkpoint).
+  The page results written before the interruption stay in the JSONL
+  files; `--catalog` or `--limit` narrows the recovery scope for very
+  large catalogs. The checkpoint DB is single-writer — run one `extract`
+  process per `json_extractor.checkpoint` at a time.
+- Because the state schema changed with parallel extraction, checkpoint
+  threads created by the older per-page-node graph are not resumable;
+  start a fresh `extract` (or delete
+  `data/interim/json_extractor.sqlite`) after upgrading.
 
 Each record (`ToolRecord`) carries the order code, provenance
 (catalog, page, page file, table index), manufacturer, record kind
@@ -539,7 +576,8 @@ Both the judge LLM and the VLM use this endpoint.
 # OpenAI-compatible provider shared by all LLM/VLM calls.
 # The API key is read from OPENAI_API_KEY (.env), never from this file.
 provider:
-  base_url: https://openrouter.ai/api/v1
+  base_url: https://routerai.ru/api/v1
+  # base_url: https://openrouter.ai/api/v1
 
 pdf_parser:                  # PDF -> Markdown stage: `aipdf2md convert` and
                              # `aipdf2md repair` (repair also consumes this
@@ -559,7 +597,7 @@ pdf_parser:                  # PDF -> Markdown stage: `aipdf2md convert` and
     max_retries: 0           # client-side retries (0 = fail fast)
 
   vlm:                       # vision model, last-resort page transcription
-    model: google/gemini-4-hydrogen
+    model: qwen/qwen3-vl-235b-a22b-instruct
     temperature: 0.0
     max_tokens: 16384        # client-side cap on output tokens
     dpi: 200                 # rasterization resolution for page images
@@ -602,6 +640,9 @@ json_extractor:              # Markdown -> JSON stage: `aipdf2md cards`,
   extract:                   # per-table extraction (aipdf2md extract)
     max_rows_per_call: 60    # long tables are extracted in row ranges
     max_context_chars: 12000 # truncation limit for page context
+    concurrency: 6           # table-bearing pages extracted in parallel
+                             # (1 = sequential); one writer thread updates
+                             # the JSONL files
 
 logging:
   level: INFO                # log level for the log file
@@ -663,7 +704,7 @@ statistics file `logs/conversion_stats.csv`:
 Example row:
 
 ```csv
-stratec-gesac-razvertki-2025.pdf,google/gemini-3.5-flash-lite,google/gemini-4-hydrogen,7,vlm,2026-12-13 01:34:53,181
+stratec-gesac-razvertki-2025.pdf,google/gemini-3.5-flash-lite,qwen/qwen3-vl-235b-a22b-instruct,7,vlm,2026-12-13 01:34:53,181
 ```
 
 ## Usage

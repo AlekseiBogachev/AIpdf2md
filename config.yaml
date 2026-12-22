@@ -1,7 +1,8 @@
 # OpenAI-compatible provider shared by all LLM/VLM calls.
 # The API key is read from OPENAI_API_KEY (.env), never from this file.
 provider:
-  base_url: https://openrouter.ai/api/v1
+  base_url: https://routerai.ru/api/v1
+  # base_url: https://openrouter.ai/api/v1
 
 pdf_parser:                  # PDF -> Markdown stage: `aipdf2md convert` and
                              # `aipdf2md repair` (repair also consumes this
@@ -27,7 +28,7 @@ pdf_parser:                  # PDF -> Markdown stage: `aipdf2md convert` and
 
   vlm:                       # vision model, last-resort page transcription
                              # (conversion fallback and repair)
-    model: google/gemini-4-hydrogen
+    model: qwen/qwen3-vl-235b-a22b-instruct
     temperature: 0.0
     max_tokens: 16384        # client-side cap on output tokens (the largest
                              # observed pages, ~25K chars, need roughly
@@ -90,6 +91,9 @@ json_extractor:              # Markdown -> JSON stage: `aipdf2md cards`,
     max_rows_per_call: 60    # long tables are extracted in row ranges of
                              # this size, header repeated
     max_context_chars: 12000 # truncation limit for page context
+    concurrency: 6           # table-bearing pages extracted in parallel
+                             # (1 = sequential); one writer thread updates
+                             # the JSONL files
 
 logging:
   level: INFO                # log level for the log file
