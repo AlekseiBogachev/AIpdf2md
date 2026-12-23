@@ -90,8 +90,8 @@ json_extractor:              # Markdown -> JSON stage: `aipdf2md cards`,
   extract:                   # per-table extraction (aipdf2md extract)
     max_rows_per_call: 60    # long tables are extracted in row ranges of
                              # this size, header repeated
-    max_context_chars: 12000 # truncation limit for page context
-    concurrency: 6           # table-bearing pages extracted in parallel
+    max_context_chars: 24000 # truncation limit for page context
+    concurrency: 10          # table-bearing pages extracted in parallel
                              # (1 = sequential); one writer thread updates
                              # the JSONL files
 
