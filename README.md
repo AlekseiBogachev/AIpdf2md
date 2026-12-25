@@ -26,11 +26,12 @@ flowchart LR
 ```
 
 - **`convert`** — each page goes through a quality triage chain (docling,
-  docling+OCR, VLM transcription) with an LLM quality judge. See
+  docling+OCR, VLM transcription) with a quality judge (a chat LLM or
+  Jev, see [Judge backends](#judge-backends)). See
   [PDF to Markdown conversion](#pdf-to-markdown-conversion).
 - **`repair`** — deterministic heuristics find pages with broken tables;
-  they are re-transcribed from the source PDFs and replaced only when
-  structurally better. See [Repairing broken
+  the judge confirms candidates, they are re-transcribed from the source
+  PDFs and replaced only when structurally better. See [Repairing broken
   pages](#repairing-broken-pages).
 - **`cards`** — per-catalog context cards (manufacturer, series map,
   units legend), reviewable before extraction. See [Catalog
@@ -119,8 +120,10 @@ keeps the first acceptable result:
 All conversions — a single page, a page range, a whole document, or a
 batch of documents — run through one **LangGraph `StateGraph` pipeline**:
 the file queue, the page loop and the triage chain are graph nodes, and
-the LLM is used only as a *quality judge* (a single structured-output call
-per attempt) and as the VLM fallback. The graph state is **checkpointed
+the judge is used only as a *quality judge* (one verdict per candidate
+attempt; a structured-output chat LLM by default or Jev, see
+[Judge backends](#judge-backends)) and as the VLM fallback. The graph
+state is **checkpointed
 between nodes** with `SqliteSaver`, so a crashed run resumes from the last
 checkpoint (see [Checkpoints & resume](#checkpoints--resume)). Each page
 is appended to the output file right after conversion — an interrupted run
@@ -137,7 +140,7 @@ flowchart TD
     INIT -->|error / empty| FIN[finalize: report]
     LOAD -->|skip: warning| NEXTF[next_file]
     LOAD -->|ok| PARSE["parse: docling, no OCR"]
-    PARSE --> JUDGE{judge: LLM verdict}
+    PARSE --> JUDGE{judge: verdict (chat LLM or Jev)}
     JUDGE -->|acceptable| SAVE["save: write page (idempotent) + CSV"]
     JUDGE -->|reject| POCR["parse_ocr: docling + OCR"]
     POCR --> JUDGE
@@ -158,11 +161,12 @@ reused as a building block of a larger multi-agent system.
 | Module | Responsibility |
 |---|---|
 | `aipdf2md.cli` | Thin click group; entry point only, no business logic. Bare `aipdf2md` prints help; every pipeline stage is a subcommand. |
-| `aipdf2md.pdf_parser.pipeline` | LangGraph pipeline: `build_pipeline()` (compiled graph, embeddable as a subgraph), `run()` entry point, LLM quality judge, tqdm progress and status narration. |
-| `aipdf2md.pdf_parser.repair` | Broken-page repair pass: heuristic detection, LLM confirm, VLM re-transcription, strict old-vs-new accept (see "Repairing broken pages"). |
+| `aipdf2md.pdf_parser.pipeline` | LangGraph pipeline: `build_pipeline()` (compiled graph, embeddable as a subgraph), `run()` entry point, tqdm progress and status narration. |
+| `aipdf2md.pdf_parser.judge` | Quality judge for `convert` and `repair`: verdict models and the `chat` / `jev` judge backends (see "Judge backends"). |
+| `aipdf2md.pdf_parser.repair` | Broken-page repair pass: heuristic detection, judge confirm, VLM re-transcription, strict old-vs-new accept (see "Repairing broken pages"). |
 | `aipdf2md.pdf_parser.mdtables` | Markdown pipe-table parsing and structural quality heuristics. |
 | `aipdf2md.pdf_parser.tools` | LangChain `@tool` functions used by the pipeline; importable for multi-agent systems. |
-| `aipdf2md.pdf_parser.prompts` | LLM/VLM/judge prompts of the PDF → Markdown stage (English only). |
+| `aipdf2md.pdf_parser.prompts` | LLM/VLM/judge prompts of the PDF → Markdown stage, chat and Jev sets side by side (English only). |
 | `aipdf2md.json_extractor.cards` | Catalog cards: per-catalog structured context (`aipdf2md cards`), reviewable before extraction. |
 | `aipdf2md.json_extractor.pipeline` | LangGraph extraction pipeline (`aipdf2md extract`): parallel per-page LLM extraction (LangChain `batch_as_completed`, bounded concurrency), card backfill, page merges, single-writer idempotent JSONL block writes, checkpointed resume per catalog. |
 | `aipdf2md.json_extractor.schema` | Pydantic schemas of the extraction stage (`CatalogCard`, `TableExtraction`, `ToolRecord`). |
@@ -171,6 +175,7 @@ reused as a building block of a larger multi-agent system.
 | `aipdf2md.json_extractor.prompts` | LLM prompts of the extraction stage (English only). |
 | `aipdf2md.config` | `config.yaml` and `.env` loading (omegaconf structured config + dotenv). |
 | `aipdf2md.data_layout` | Path rules of the `data/` layout shared by all stages: catalog discovery, JSON artifact paths, source PDF path. |
+| `aipdf2md.text` | Shared text helpers: symmetric head+tail `truncate_excerpt` for judge and extraction prompts. |
 | `aipdf2md.log` | Logging setup and CSV conversion statistics under `logs/`. |
 
 ## Checkpoints & resume
@@ -242,6 +247,79 @@ resets all runs.
 | `make_page_path` | Builds the zero-padded `page_<NNN>.md` file path for one page in `--split-pages` mode. |
 | `save_markdown` | Writes or appends Markdown to a file. |
 
+## Judge backends
+
+The quality judge is used in two stages — `convert` and `repair`. Both
+support two interchangeable backends selected by
+`pdf_parser.judge.backend` in `config.yaml`. The configurations of both
+backends stay in the file at the same time; switching is a one-field
+change, and `max_chars`, `timeout`, `max_retries` apply to both.
+
+| Backend | How it decides | Verdict payload |
+|---|---|---|
+| `chat` (default) | An OpenAI-compatible chat model called with structured output (`ChatOpenAI.with_structured_output`); prompts `JUDGE_PROMPT`, `CONFIRM_PROMPT`, `REPAIR_JUDGE_PROMPT` | verdict + free-text `reason` |
+| `jev` | The TypeSafe **Jev** decision model through `langchain-typesafe` (`TypeSafeClassifier`, a LangChain `BaseDecisionModel` posting to `<base_url>/v1/systemone`); prompts `JEV_*` in `pdf_parser/prompts.py` | calibrated `noul` probability + diagnostic `choice` |
+
+Jev is a non-generative "decision model": each request sends the page
+text as `state` (`{"page": ..., "markdown": ...}`, `{"heuristics": [...],
+"markdown": ...}` or `{"old": ..., "new": ...}`) and asks typed
+questions — a `Noul` yes/no judgment and a diagnostic `Choice` question
+in the same request. The verdict is
+`noul >= pdf_parser.judge.jev.threshold` (`threshold` in [0, 1], default
+0.5); in every case "yes" means the existing positive verdict of the
+stage. The reason is built deterministically, for example:
+
+```text
+jev noul=0.04 (< 0.5); defect=missing_content (0.92); model=typesafe/jev-1.16
+```
+
+The response's pinned model snapshot (`typesafe/jev-1.16` while the
+configured alias is `~typesafe/jev-latest`), the `noul` probability and
+the token usage are logged, and the last decision's probability and
+threshold of each page are written to `logs/conversion_stats.csv` (see
+[Logging](#logging)). Jev requests authenticate with `OPENAI_API_KEY`;
+`pdf_parser.judge.jev.base_url` is the API root that the client appends
+`/v1/systemone` to — RouterAI uses `https://routerai.ru/api`
+(`provider.base_url` without `/v1`), OpenRouter uses
+`https://openrouter.ai/api`. Any judge failure (timeout, HTTP error,
+malformed response) is handled like a chat-judge failure: the verdict is
+negative, so the calling stage keeps its safe fallback.
+
+### What the judge decides at each call site
+
+- **`convert` — quality triage** (`judge_quality`, after each candidate
+  transcription). The `acceptable` Noul answers "is the Markdown text an
+  acceptable conversion of this page?" — coherent, complete, tables
+  intact, order codes untruncated, the pipeline length-cut marker not
+  treated as a defect — as opposed to a defect: `mojibake` (corrupted
+  text layer), `garbled_text`, `collapsed_table`, `missing_content`, or
+  `other`. The diagnostic `defect` Choice names which defect was found.
+  A probability below the threshold rejects the candidate: `parsing` →
+  `ocr` → `vlm`. The chat backend asks the same judgment through
+  `JUDGE_PROMPT` and returns `{acceptable, reason}`.
+- **`repair` — confirm** (`confirm_broken`, on heuristically flagged
+  pages except `manual`, `collapsed_table`, and `sparse_table`). The
+  `broken` Noul answers "is the page's table content genuinely unusable?"
+  and the diagnostic `reason` Choice says why: `broken_table` (collapsed
+  or vanished product table), `truncated_codes`, `toc_scramble`, `other`,
+  or `none`. The heuristic signals are hints, not proof; below threshold
+  the candidate is a false alarm and is skipped without a VLM call. The
+  chat backend uses `CONFIRM_PROMPT` and returns `{broken, reason}`.
+- **`repair` — accept** (`judge_repair`, old vs new page). The `better`
+  Noul answers "is the VLM re-transcription in `new` structurally
+  strictly better than the original in `old`?" — proper tables, complete
+  order codes, no lost code or content, glued codes split, empty
+  `○/●/√` marker cells filled — and the diagnostic `improvement` Choice
+  names the improvement: `tables_better`, `codes_complete`,
+  `symbols_filled`, `not_better`, or `other`. Below threshold (or when
+  in doubt) the original page is kept. The chat backend uses
+  `REPAIR_JUDGE_PROMPT` and returns `{better, reason}`.
+
+The judge is **not** used by `cards`, `extract`, or `validate`:
+extraction uses its own `json_extractor.model`. Changing
+`pdf_parser.judge.backend` switches the judge for `convert` and `repair`
+only.
+
 ## Repairing broken pages
 
 Some converted pages come out with broken tables even after the triage
@@ -255,7 +333,7 @@ PDFs with the VLM:
 flowchart TD
     START --> INIT[init_queue: catalogs of pages dirs]
     INIT --> DETECT[detect: mdtables heuristics]
-    DETECT -->|candidate| CONFIRM[confirm: LLM verdict]
+    DETECT -->|candidate| CONFIRM[confirm: judge verdict]
     DETECT -->|none / --detect-only| NEXTC[next_catalog]
     CONFIRM -->|broken| REPAIR[repair: VLM re-transcribe]
     CONFIRM -->|false alarm| NEXTC
@@ -267,7 +345,7 @@ flowchart TD
     NEXTC --> FIN[finalize: report] --> END
 ```
 
-**Detection is deterministic** (no LLM): every `page_*.md` is parsed
+**Detection is deterministic** (no judge): every `page_*.md` is parsed
 and scored by structural heuristics:
 
 | Heuristic | Signature |
@@ -285,26 +363,29 @@ and scored by structural heuristics:
 
 Manual page lists bypass detection and the confirm step (the user is
 the confirmation); `toc_scramble`, `multi_code_cell`, and
-`multi_value_cell` candidates go through the LLM confirm like the other
-non-`collapsed_table` triggers; `sparse_table` skips the confirm step
-(image glyphs are invisible to text heuristics and the text judge
-alike).
+`multi_value_cell` candidates go through the judge confirm like the
+other non-`collapsed_table` triggers; `sparse_table` skips the confirm
+step (image glyphs are invisible to text heuristics and to the text
+judge alike).
 
 The order-code column is found by header keywords (`артикул`, `код для
 заказа`, `код заказа`, `обозначение`, and English counterparts); with
 duplicated multi-level headers the least-empty matching column wins.
 
 **Confirm.** Heuristics deliberately over-report, so each candidate is
-verified by the judge LLM (`{broken, reason}`) before any VLM call is
-spent — except `collapsed_table`, which is a structural certainty (a
-single digit-dense giant cell) and skips confirmation (an LLM verdict
-on a truncated excerpt only adds false alarms there). Disable the
-confirm step entirely with `pdf_parser.repair.confirm_with_llm: false`.
+verified by the judge (`{broken, reason}` — a chat LLM or Jev, see
+[Judge backends](#judge-backends)) before any VLM call is spent — except
+`collapsed_table`, which is a structural certainty (a single digit-dense
+giant cell) and skips confirmation (a judge verdict on a truncated
+excerpt only adds false alarms there). For Jev the `broken` probability
+must reach `pdf_parser.judge.jev.threshold`. Disable the confirm step
+entirely with `pdf_parser.repair.confirm_with_llm: false`.
 
 **Accept.** A confirmed page is re-transcribed with the strengthened
 VLM prompt, and a strict judge compares old vs new: the page file is
 overwritten **only when the new version is structurally better**
-(proper Markdown tables, complete order codes, no lost content).
+(proper Markdown tables, complete order codes, no lost content). With
+Jev the `better` probability must reach `pdf_parser.judge.jev.threshold`.
 Overwritten originals are backed up to
 `<pdf_parser.repair.backup_dir>/<timestamp>/<catalog>/page_NNN.md`.
 
@@ -312,7 +393,7 @@ The pass is checkpointed into `pdf_parser.checkpoint` (thread ids carry the
 `repair-` prefix) and resumes with `--resume`, like the conversion. A
 tqdm progress bar (catalogs + candidate pages) and status narration
 show the run's decisions live. Start with a dry run — the candidate
-list costs no LLM calls:
+list costs no judge or VLM calls:
 
 ```sh
 uv run aipdf2md repair --detect-only        # list suspects, touch nothing
@@ -558,7 +639,7 @@ existing environment is used as-is.
 
 | Variable | Description |
 |---|---|
-| `OPENAI_API_KEY` | **Required.** API key for the OpenAI-compatible provider selected by `provider.base_url`. |
+| `OPENAI_API_KEY` | **Required.** API key for the OpenAI-compatible provider selected by `provider.base_url`; also authenticates the Jev judge backend (`pdf_parser.judge.jev`). |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | Optional proxy settings. |
 
 ### `config.yaml`
@@ -570,7 +651,9 @@ CLI exits with an error — no upward search is performed.
 The pipeline talks to **any OpenAI-compatible endpoint**: point
 `provider.base_url` at your provider (OpenRouter, vLLM, LM Studio,
 DeepSeek, official OpenAI, …) and put its API key into `OPENAI_API_KEY`.
-Both the judge LLM and the VLM use this endpoint.
+The chat judge backend and the VLM use this endpoint; the Jev judge
+backend uses its own `pdf_parser.judge.jev.base_url` (see [Judge
+backends](#judge-backends)).
 
 ```yaml
 # OpenAI-compatible provider shared by all LLM/VLM calls.
@@ -587,14 +670,40 @@ pdf_parser:                  # PDF -> Markdown stage: `aipdf2md convert` and
                              # converted Markdown (one directory per catalog)
   checkpoint: data/interim/checkpoints.sqlite
 
-  judge:                     # quality-judge LLM (conversion triage verdicts
-                             # and the repair pass's confirm/accept verdicts)
+  judge:                     # quality judge (conversion triage verdicts and
+                             # the repair pass's confirm/accept verdicts)
+    backend: chat            # judge backend: `chat` (structured-output LLM
+                             # configured below) or `jev` (TypeSafe Jev
+                             # decision model configured in `judge.jev`);
+                             # applies to both convert and repair
     model: google/gemini-3.5-flash-lite
-    temperature: 0.0
-    max_chars: 10000         # truncation limit for texts sent to the judge
-    max_tokens: 1024         # hard cap on the verdict generation
-    timeout: 120             # per-request timeout, seconds
-    max_retries: 0           # client-side retries (0 = fail fast)
+                             # chat backend only: LLM model for the
+                             # structured verdicts; ignored when backend
+                             # is `jev`
+    temperature: 0.0         # chat backend only: sampling temperature
+    max_chars: 10000         # truncation limit for texts sent to the judge;
+                             # 0 = no truncation (both backends)
+    max_tokens: 1024         # chat backend only: hard cap on the verdict
+                             # generation
+    timeout: 120             # per-request timeout, seconds (both backends)
+    max_retries: 0           # client-side retries (0 = fail fast; both)
+    jev:                     # jev backend only: TypeSafe Jev decision model
+                             # answering typed questions about the page text
+                             # with a probability instead of generated text;
+                             # authenticates with OPENAI_API_KEY
+      model: "~typesafe/jev-latest"
+                             # Jev model alias: follows the current Jev
+                             # release on RouterAI; the response's pinned
+                             # snapshot (e.g. `typesafe/jev-1.16`) is logged
+                             # and written to the stats CSV instead
+      base_url: https://routerai.ru/api
+                             # TypeSafe API root; the client posts to
+                             # `<base_url>/v1/systemone` (= provider.base_url
+                             # without the `/v1` suffix; OpenRouter:
+                             # https://openrouter.ai/api)
+      threshold: 0.5         # verdict cut-off: noul >= threshold means "yes"
+                             # (acceptable / broken / better), below means
+                             # "no"; range [0, 1]
 
   vlm:                       # vision model, last-resort page transcription
     model: qwen/qwen3-vl-235b-a22b-instruct
@@ -608,7 +717,7 @@ pdf_parser:                  # PDF -> Markdown stage: `aipdf2md convert` and
 
   repair:                    # the broken-page repair pass
     backup_dir: data/interim/repair_backup
-    confirm_with_llm: true   # LLM-confirms heuristic candidates before
+    confirm_with_llm: true   # judge-confirms heuristic candidates before
                              # spending VLM calls on them
     heuristics:              # suspicion thresholds of the repair detector
       collapsed_min_cell_len: 500
@@ -639,8 +748,8 @@ json_extractor:              # Markdown -> JSON stage: `aipdf2md cards`,
 
   extract:                   # per-table extraction (aipdf2md extract)
     max_rows_per_call: 60    # long tables are extracted in row ranges
-    max_context_chars: 12000 # truncation limit for page context
-    concurrency: 6           # table-bearing pages extracted in parallel
+    max_context_chars: 24000 # truncation limit for page context
+    concurrency: 10          # table-bearing pages extracted in parallel
                              # (1 = sequential); one writer thread updates
                              # the JSONL files
 
@@ -652,8 +761,10 @@ logging:
 ```
 
 The keys are validated against a schema when the file is loaded: an
-unknown key (e.g. a typo) fails at startup, and the three keys without
-defaults — `pdf_parser.judge.model`, `pdf_parser.vlm.model`, and
+unknown key (e.g. a typo) fails at startup, `pdf_parser.judge.backend`
+must be `chat` or `jev`, `pdf_parser.judge.jev.threshold` must be in
+[0, 1], and the three keys without defaults — `pdf_parser.judge.model`
+(required only with `backend: chat`), `pdf_parser.vlm.model`, and
 `json_extractor.model` — are reported as missing. Every other key may be
 omitted and takes the default shown above.
 
@@ -684,10 +795,11 @@ re-run the affected files.
 Every run creates a timestamped log file under `logs/`
 (e.g. `logs/2026_12_13T01_30_00-aipdf2md.log`, rotated at
 `logging.max_bytes` × `logging.backup_count` backups — 10 MiB × 5 by
-default). It records every tool call, every LLM judge verdict and VLM
-request, and the final report. Set `logging.level: DEBUG` in `config.yaml`
-to also capture full judge prompts and converted page texts. The console
-shows only the tqdm progress bar, status narration, and warnings.
+default). It records every tool call, every judge verdict (chat LLM or
+Jev) and VLM request, and the final report. Set `logging.level: DEBUG` in
+`config.yaml` to also capture full judge prompts/requests and converted
+page texts. The console shows only the tqdm progress bar, status
+narration, and warnings.
 
 In addition, every recognized page appends one row to the cumulative
 statistics file `logs/conversion_stats.csv`:
@@ -695,16 +807,26 @@ statistics file `logs/conversion_stats.csv`:
 | Column | Content |
 |---|---|
 | `file` | Name of the processed PDF file. |
-| `llm_model` | Judge LLM from `config.yaml` (`pdf_parser.judge.model`). |
+| `judge_backend` | Active judge backend (`pdf_parser.judge.backend`): `chat` or `jev`. |
+| `judge_model` | Model that produced the verdict: `pdf_parser.judge.model` for `chat`, or the pinned Jev snapshot from the response (e.g. `typesafe/jev-1.16`) for `jev`. |
 | `vlm_model` | VLM from `config.yaml` (`pdf_parser.vlm.model`). |
 | `page` | Absolute 1-based page number. |
 | `method` | Method the page finished with: `parsing` (docling), `ocr` (docling+OCR), `vlm`, or `failed` (no method produced an acceptable result). |
+| `judge_probability` | Jev `noul` probability of the last judge call for the page — the decision that led to the final method; for `vlm` and `failed` this is the rejected OCR verdict, because VLM output is not judged. Empty for `chat` and for failed judge calls. |
+| `judge_threshold` | Jev threshold (`pdf_parser.judge.jev.threshold`) used for that decision. Empty for `chat`. |
 | `finished_at` | Page completion timestamp, same format as the log (`2026-12-13 01:34:53,181`). |
 
-Example row:
+If an existing `conversion_stats.csv` was written with an older column
+set (for example the former `llm_model` column before the Jev judge was
+added), it is archived next to it as
+`conversion_stats.legacy-<timestamp>.csv` and a fresh file with the
+current header is started, so old rows are kept separate and never mixed
+under the new header.
+
+Example row (`jev` backend):
 
 ```csv
-stratec-gesac-razvertki-2025.pdf,google/gemini-3.5-flash-lite,qwen/qwen3-vl-235b-a22b-instruct,7,vlm,2026-12-13 01:34:53,181
+stratec-gesac-razvertki-2025.pdf,jev,typesafe/jev-1.16,qwen/qwen3-vl-235b-a22b-instruct,7,vlm,0.04,0.5,"2026-12-25 01:34:53,181"
 ```
 
 ## Usage
@@ -766,8 +888,9 @@ docling+OCR, VLM, or VLM (failed)).
 ```
 AIpdf2md/
 ├── src/aipdf2md/       # the package: cli (group), config, data_layout,
-│   │                   # log, progress
-│   ├── pdf_parser/     # the PDF → Markdown stage: pipeline, tools, prompts
+│   │                   # log, progress, text
+│   ├── pdf_parser/     # the PDF → Markdown stage: pipeline, judge, repair,
+│   │                   # mdtables, tools, prompts
 │   └── json_extractor/ # the Markdown → JSON stage: pipeline, cards,
 │                       # schema, normalize, validate, prompts
 ├── data/               # see "Data layout" (gitignored)

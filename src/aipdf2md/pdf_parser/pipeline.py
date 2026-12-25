@@ -4,8 +4,9 @@ The file queue, the page loop and the quality triage chain
 (docling -> docling+OCR -> VLM) are modeled as a ``StateGraph`` whose
 state is checkpointed between nodes with ``SqliteSaver``. A crashed run
 is resumed from the last checkpoint by re-invoking the graph with the
-same thread id (the ``--resume`` CLI flag). The LLM is used only as a
-quality judge (structured output) and as the VLM transcription fallback.
+same thread id (the ``--resume`` CLI flag). The judge (an LLM or Jev,
+see :mod:`aipdf2md.pdf_parser.judge`) is used only for quality verdicts
+and as the VLM transcription fallback.
 """
 
 import hashlib
@@ -15,16 +16,14 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TypedDict
 
-from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from omegaconf import DictConfig
-from pydantic import BaseModel, Field
 from tqdm import tqdm
 
 from aipdf2md.config import load_config, load_env
 from aipdf2md.log import log_page_stat, setup_logging
-from aipdf2md.pdf_parser.prompts import JUDGE_PROMPT
+from aipdf2md.pdf_parser.judge import judge_model_name, judge_quality
 from aipdf2md.pdf_parser.tools import (
     inspect_pdf,
     make_output_path,
@@ -81,6 +80,14 @@ class PipelineState(TypedDict):
         Canonical ``Method`` value of the current triage stage.
     verdict : bool
         Last judge verdict for the current page.
+    judge_probability : float | None
+        Last Jev ``noul`` probability for the current page (``None`` for
+        the chat backend or a failed call).
+    judge_threshold : float | None
+        Jev threshold the decision used (``None`` for the chat backend).
+    judge_model : str | None
+        Judge model that produced the last verdict (pinned Jev snapshot
+        where available).
     methods : dict[int, str]
         Accumulated page -> method mapping for the report.
     outcomes : list[str]
@@ -113,6 +120,9 @@ class PipelineState(TypedDict):
     text: str
     method: str
     verdict: bool
+    judge_probability: float | None
+    judge_threshold: float | None
+    judge_model: str | None
     methods: dict[int, str]
     outcomes: list[str]
     input_file: str | None
@@ -124,15 +134,6 @@ class PipelineState(TypedDict):
     fresh: bool
     error: str
     report: str
-
-
-class QualityAssessment(BaseModel):
-    """Quality assessment of a single-page conversion result."""
-
-    acceptable: bool = Field(
-        description="Whether the conversion result is acceptable."
-    )
-    reason: str = Field(description="Brief justification of the verdict.")
 
 
 _CFG: DictConfig | None = None
@@ -237,94 +238,6 @@ def _close_bars() -> None:
         if bar is not None:
             bar.close()
     _QUEUE_BAR = _PAGE_BAR = None
-
-
-def truncate_excerpt(text: str, max_chars: int) -> str:
-    """Truncate a page text symmetrically for an LLM prompt.
-
-    Texts longer than ``max_chars`` are cut in the middle; the cut is
-    marked explicitly so the judge does not treat it as missing content.
-    ``max_chars <= 0`` disables truncation.
-
-    Parameters
-    ----------
-    text : str
-        The page text to shorten.
-    max_chars : int
-        Maximum excerpt length; 0 or negative disables truncation.
-
-    Returns
-    -------
-    str
-        The (possibly shortened) excerpt.
-    """
-    if 0 < max_chars < len(text):
-        half = max_chars // 2
-        return (
-            text[:half]
-            + "\n<<< MIDDLE OF THE PAGE OMITTED FOR LENGTH >>>\n"
-            + text[-half:]
-        )
-    return text
-
-
-def judge_quality(
-    text: str,
-    page: int,
-    config: DictConfig | None = None,
-) -> QualityAssessment:
-    """Assess the quality of a converted page with an LLM judge.
-
-    The judge is a single structured-output call. Texts longer than
-    ``judge.max_chars`` from the configuration are truncated symmetrically
-    (head + tail); ``max_chars: 0`` disables truncation. The call is
-    capped at ``judge.max_tokens`` output tokens and fails fast
-    (``judge.timeout``, ``judge.max_retries``), so a runaway or stalled
-    generation escalates within seconds-to-minutes instead of streaming
-    up to the model's output ceiling. Judge failures are treated as
-    "unacceptable" so the triage chain escalates.
-
-    Parameters
-    ----------
-    text : str
-        The conversion result to assess.
-    page : int
-        1-based page number the text belongs to.
-    config : DictConfig | None, optional
-        The configuration. When omitted, the cached/injected one is
-        used, falling back to ``config.yaml``.
-
-    Returns
-    -------
-    QualityAssessment
-        The verdict with a brief justification.
-    """
-    cfg = config if config is not None else _cfg()
-    excerpt = truncate_excerpt(text, int(cfg.pdf_parser.judge.max_chars))
-    prompt = f"{JUDGE_PROMPT}\n\nPage number: {page}\n---\n{excerpt}\n---"
-    logger.debug("judge prompt for page %d:\n%s", page, prompt)
-    judge = ChatOpenAI(
-        model=cfg.pdf_parser.judge.model,
-        temperature=cfg.pdf_parser.judge.temperature,
-        base_url=cfg.provider.base_url,
-        max_tokens=cfg.pdf_parser.judge.max_tokens,
-        timeout=cfg.pdf_parser.judge.timeout,
-        max_retries=cfg.pdf_parser.judge.max_retries,
-    ).with_structured_output(QualityAssessment)
-    try:
-        verdict = judge.invoke(prompt)
-    except Exception as exc:  # noqa: BLE001 - escalate on any judge failure
-        logger.exception("judge call failed for page %d", page)
-        return QualityAssessment(
-            acceptable=False, reason=f"judge call failed: {exc}"
-        )
-    logger.info(
-        "judge verdict for page %d: acceptable=%s (%s)",
-        page,
-        verdict.acceptable,
-        verdict.reason,
-    )
-    return verdict
 
 
 # --------------------------------------------------------------------------
@@ -576,7 +489,9 @@ def _node_judge(state: PipelineState) -> dict:
     Returns
     -------
     dict
-        The boolean ``verdict``.
+        The boolean ``verdict`` plus judge metadata for the statistics
+        CSV: ``judge_probability``, ``judge_threshold`` and
+        ``judge_model``.
     """
     cfg = _cfg()
     page = state["page"]
@@ -598,7 +513,12 @@ def _node_judge(state: PipelineState) -> dict:
             f"Page {page} — OCR output failed the quality check "
             f"({verdict.reason}); falling back to VLM transcription"
         )
-    return {"verdict": verdict.acceptable}
+    return {
+        "verdict": verdict.acceptable,
+        "judge_probability": verdict.probability,
+        "judge_threshold": verdict.threshold,
+        "judge_model": verdict.model or judge_model_name(cfg),
+    }
 
 
 def _node_vlm(state: PipelineState) -> dict:
@@ -652,7 +572,8 @@ def _node_save(state: PipelineState) -> dict:
     mid-save), the write is skipped so resumed runs never duplicate
     pages; in split-pages mode each page is written to its own
     ``page_<NNN>.md`` file with an overwriting write, which is
-    idempotent by construction.
+    idempotent by construction. The statistics row carries the judge
+    backend, model, and (for Jev) the last probability and threshold.
 
     Parameters
     ----------
@@ -702,10 +623,13 @@ def _node_save(state: PipelineState) -> dict:
     log_page_stat(
         cfg.logging.dir,
         Path(pdf).name,
-        cfg.pdf_parser.judge.model,
-        cfg.pdf_parser.vlm.model,
-        page,
-        method,
+        judge_backend=str(cfg.pdf_parser.judge.backend),
+        judge_model=(state.get("judge_model") or judge_model_name(cfg)),
+        vlm_model=cfg.pdf_parser.vlm.model,
+        page=page,
+        method=method,
+        judge_probability=state.get("judge_probability"),
+        judge_threshold=state.get("judge_threshold"),
     )
     update = {
         "methods": {**state["methods"], page: method.value},
@@ -1022,6 +946,9 @@ def run(
         "text": "",
         "method": "",
         "verdict": False,
+        "judge_probability": None,
+        "judge_threshold": None,
+        "judge_model": None,
         "methods": {},
         "outcomes": [],
         "input_file": str(input_file) if input_file is not None else None,

@@ -18,15 +18,33 @@ class ProviderConfig:
 
 
 @dataclass
-class JudgeConfig:
-    """Quality-judge LLM settings (conversion and repair verdicts)."""
+class JevJudgeConfig:
+    """TypeSafe Jev decision-model judge settings (``judge.backend: jev``)."""
 
+    model: str = "~typesafe/jev-latest"
+    base_url: str = "https://routerai.ru/api"
+    threshold: float = 0.5
+
+
+@dataclass
+class JudgeConfig:
+    """Judge settings for conversion and repair verdicts.
+
+    ``backend`` selects the implementation: ``chat`` (an OpenAI-compatible
+    chat model called with structured output, configured by ``model``,
+    ``temperature`` and ``max_tokens``) or ``jev`` (the TypeSafe Jev
+    decision model configured by ``jev``). ``max_chars``, ``timeout`` and
+    ``max_retries`` apply to both backends.
+    """
+
+    backend: str = "chat"
     model: str = MISSING
     temperature: float = 0.0
     max_chars: int = 10000
     max_tokens: int = 1024
     timeout: float = 120.0
     max_retries: int = 0
+    jev: JevJudgeConfig = field(default_factory=JevJudgeConfig)
 
 
 @dataclass
@@ -184,7 +202,9 @@ def load_config(config_path: str | Path | None = None) -> DictConfig:
     performed. The YAML is merged over the :class:`Config` schema, so any
     key may be omitted (schema defaults apply), an unknown key (e.g. a
     typo) fails immediately, and mandatory keys without defaults are
-    checked here rather than at first use.
+    checked here rather than at first use. ``pdf_parser.judge.model`` is
+    required only when ``pdf_parser.judge.backend`` is ``chat``; the
+    backend name and the Jev threshold range are validated here as well.
 
     Parameters
     ----------
@@ -201,8 +221,10 @@ def load_config(config_path: str | Path | None = None) -> DictConfig:
     FileNotFoundError
         If the configuration file does not exist at the given path.
     ValueError
-        If a mandatory key (``pdf_parser.judge.model``,
-        ``pdf_parser.vlm.model``, ``json_extractor.model``) is missing.
+        If a mandatory key (``pdf_parser.judge.model`` for the ``chat``
+        judge backend, ``pdf_parser.vlm.model``, ``json_extractor.model``)
+        is missing, ``pdf_parser.judge.backend`` is not ``chat`` or
+        ``jev``, or ``pdf_parser.judge.jev.threshold`` is outside [0, 1].
     omegaconf.errors.ConfigKeyError
         If the YAML contains a key that is not in the schema.
     """
@@ -213,13 +235,28 @@ def load_config(config_path: str | Path | None = None) -> DictConfig:
             "with --config-path or run from the project root."
         )
     cfg = OmegaConf.merge(OmegaConf.structured(Config), OmegaConf.load(path))
+    judge_cfg = cfg.pdf_parser.judge
+    backend = str(judge_cfg.backend)
+    if backend not in ("chat", "jev"):
+        raise ValueError(
+            f"Invalid pdf_parser.judge.backend in {path}: {backend!r} "
+            "(expected 'chat' or 'jev')."
+        )
+    threshold = float(judge_cfg.jev.threshold)
+    if not 0.0 <= threshold <= 1.0:
+        raise ValueError(
+            f"Invalid pdf_parser.judge.jev.threshold in {path}: "
+            f"{threshold} (expected a value in [0, 1])."
+        )
+    required = [
+        ("pdf_parser.vlm.model", cfg.pdf_parser.vlm),
+        ("json_extractor.model", cfg.json_extractor),
+    ]
+    if backend == "chat":
+        required.insert(0, ("pdf_parser.judge.model", judge_cfg))
     missing = [
         dotted
-        for dotted, section in (
-            ("pdf_parser.judge.model", cfg.pdf_parser.judge),
-            ("pdf_parser.vlm.model", cfg.pdf_parser.vlm),
-            ("json_extractor.model", cfg.json_extractor),
-        )
+        for dotted, section in required
         if OmegaConf.is_missing(section, "model")
     ]
     if missing:

@@ -569,7 +569,7 @@ def toc_scramble(
     signatures: cells gluing two page numbers (``038 084``), page
     numbers dumped as bare-number lines, or ``●``-terminated section
     titles detached from their page numbers. Fires only when the TOC
-    gate also holds; goes through the LLM confirm like the other
+    gate also holds; goes through the judge confirm like the other
     non-collapsed triggers.
 
     Parameters

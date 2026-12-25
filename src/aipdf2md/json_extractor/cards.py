@@ -27,7 +27,7 @@ from aipdf2md.data_layout import card_path, select_catalogs
 from aipdf2md.json_extractor.prompts import CARD_PROMPT
 from aipdf2md.json_extractor.schema import CatalogCard
 from aipdf2md.log import setup_logging
-from aipdf2md.pdf_parser.pipeline import truncate_excerpt
+from aipdf2md.text import truncate_excerpt
 
 logger = logging.getLogger(__name__)
 

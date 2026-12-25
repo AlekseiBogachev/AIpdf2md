@@ -15,16 +15,43 @@ pdf_parser:                  # PDF -> Markdown stage: `aipdf2md convert` and
   checkpoint: data/interim/checkpoints.sqlite
                              # LangGraph run checkpoints (convert + repair)
 
-  judge:                     # quality-judge LLM (conversion triage verdicts
-                             # and the repair pass's confirm/accept verdicts)
+  judge:                     # quality judge (conversion triage verdicts and
+                             # the repair pass's confirm/accept verdicts)
+    backend: chat            # judge backend: `chat` (structured-output LLM
+                             # configured below) or `jev` (TypeSafe Jev
+                             # decision model configured in `judge.jev`);
+                             # applies to both convert and repair
     model: google/gemini-3.5-flash-lite
-    temperature: 0.0
+                             # chat backend only: LLM model for the
+                             # structured verdicts; ignored when backend
+                             # is `jev`
+    temperature: 0.0         # chat backend only: sampling temperature
     max_chars: 10000         # truncation limit for texts sent to the judge;
-                             # 0 = no truncation
-    max_tokens: 1024         # hard cap on the verdict generation — a runaway
-                             # response dies here, not at the model's ceiling
-    timeout: 120             # per-request timeout, seconds
-    max_retries: 0           # client-side retries (0 = fail fast and escalate)
+                             # 0 = no truncation (both backends)
+    max_tokens: 1024         # chat backend only: hard cap on the verdict
+                             # generation — a runaway response dies here,
+                             # not at the model's ceiling
+    timeout: 120             # per-request timeout, seconds (both backends)
+    max_retries: 0           # client-side retries (0 = fail fast and escalate;
+                             # both backends)
+    jev:                     # jev backend only: TypeSafe Jev decision model
+                             # answering typed questions about the page text
+                             # with a probability instead of generated text;
+                             # authenticates with OPENAI_API_KEY
+      model: "~typesafe/jev-latest"
+                             # Jev model alias: `~typesafe/jev-latest` follows
+                             # the current Jev release on RouterAI; the
+                             # response's pinned snapshot (e.g.
+                             # `typesafe/jev-1.16`) is logged and written to
+                             # the stats CSV instead
+      base_url: https://routerai.ru/api
+                             # TypeSafe API root; the client posts to
+                             # `<base_url>/v1/systemone` (= provider.base_url
+                             # without the `/v1` suffix; OpenRouter:
+                             # https://openrouter.ai/api)
+      threshold: 0.5         # verdict cut-off: noul >= threshold means "yes"
+                             # (acceptable / broken / better), below means
+                             # "no"; range [0, 1]
 
   vlm:                       # vision model, last-resort page transcription
                              # (conversion fallback and repair)

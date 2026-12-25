@@ -68,8 +68,8 @@ from aipdf2md.pdf_parser.mdtables import (
     is_collapsed_table,
     strip_tables,
 )
-from aipdf2md.pdf_parser.pipeline import truncate_excerpt
 from aipdf2md.progress import StageBars
+from aipdf2md.text import truncate_excerpt
 
 logger = logging.getLogger(__name__)
 

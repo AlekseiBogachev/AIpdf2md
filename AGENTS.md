@@ -15,17 +15,25 @@ will feed a technologist's assistant agent. There are no tests and no CI yet.
   prints help; every pipeline stage is an explicit subcommand (`convert`, …).
 - `src/aipdf2md/pdf_parser/` — the PDF → Markdown stage package:
   - `pipeline.py` — conversion workflow orchestration: a LangGraph
-    `StateGraph` (file queue, quality triage, LLM judge) checkpointed with
-    `SqliteSaver` (DB path from `pdf_parser.checkpoint` in `config.yaml`,
-    default `data/interim/checkpoints.sqlite`), resumable via `--resume`;
-    tqdm progress and status narration.
+    `StateGraph` (file queue, quality triage, judge verdicts via
+    `judge.py`) checkpointed with `SqliteSaver` (DB path from
+    `pdf_parser.checkpoint` in `config.yaml`, default
+    `data/interim/checkpoints.sqlite`), resumable via `--resume`; tqdm
+    progress and status narration.
+  - `judge.py` — the quality judge shared by `convert` and `repair`:
+    verdict models (`QualityAssessment`, `BrokenVerdict`, `AcceptVerdict`)
+    and two backends selected by `pdf_parser.judge.backend` — `chat`
+    (structured-output `ChatOpenAI`) and `jev` (TypeSafe Jev decision
+    model via `langchain-typesafe`, `noul` probability vs
+    `judge.jev.threshold`, diagnostic `choice`).
   - `repair.py` — broken-page repair pass (`aipdf2md repair`): heuristic
-    detection, optional LLM confirm, VLM re-transcription, strict
+    detection, optional judge confirm, VLM re-transcription, strict
     old-vs-new accept, backups under `pdf_parser.repair.backup_dir`.
   - `mdtables.py` — Markdown pipe-table parsing and structural quality
     heuristics (used by `repair.py` and by the JSON extraction stage).
   - `tools.py` — pipeline tools (LangChain `@tool` functions).
-  - `prompts.py` — the stage's LLM/VLM prompts (English only).
+  - `prompts.py` — the stage's LLM/VLM prompts and the Jev judge prompts
+    (chat and Jev sets side by side, English only).
 - `src/aipdf2md/json_extractor/` — the Markdown → JSON extraction stage package:
   - `pipeline.py` — extraction workflow (`aipdf2md extract`): LangGraph
     `StateGraph` (per-page LangChain `Runnable` batch with bounded
@@ -52,7 +60,10 @@ will feed a technologist's assistant agent. There are no tests and no CI yet.
   `records.jsonl`, `pages.jsonl`, `failures.jsonl`) and the source PDF
   path. A catalog id is the source PDF stem everywhere.
 - `src/aipdf2md/log.py` — logging setup (module `logging`, files under `logs/`)
-  and per-page CSV statistics (`logs/conversion_stats.csv`).
+  and per-page CSV statistics (`logs/conversion_stats.csv`, including the
+  judge backend/model and Jev probability/threshold; legacy headers are
+  archived on append).
+- `src/aipdf2md/text.py` — shared text helpers (`truncate_excerpt`).
 - `src/aipdf2md/progress.py` — shared tqdm queue+page progress bars
   (`StageBars`) used by the repair/extract/cards stages; bars are
   transient and rebuilt from checkpointed state on `--resume`.
@@ -101,7 +112,13 @@ will feed a technologist's assistant agent. There are no tests and no CI yet.
 - **LangChain** with `langchain-openai` for LLM/VLM calls — any
   OpenAI-compatible provider via `provider.base_url` in `config.yaml`; the API key
   is read from `OPENAI_API_KEY`.
-- LangChain/LangGraph docs: query the `docs-langchain` and `reference-langchain` MCP servers instead of relying on prior knowledge — pinned deps (`langchain-openai>=1.8`, `langgraph>=1.3`) are newer than model training data. For docling, use context7 (`/docling-project/docling`).
+- **LangChain decision models** with `langchain-typesafe` (`TypeSafeClassifier`,
+  `Noul`/`Choice`/`NoulCriteria`) for the optional Jev judge backend
+  (`pdf_parser.judge.backend: jev`); Jev uses `judge.jev.base_url`
+  (RouterAI `https://routerai.ru/api`, POSTs to `/v1/systemone`) and the
+  same `OPENAI_API_KEY`. Switching `judge.backend` between `chat` and
+  `jev` switches the prompt set in `pdf_parser/prompts.py` as well.
+- LangChain/LangGraph docs: query the `docs-langchain` and `reference-langchain` MCP servers instead of relying on prior knowledge — pinned deps (`langchain-openai>=1.8`, `langgraph>=1.3`, `langchain-typesafe>=0.1`) are newer than model training data. For docling, use context7 (`/docling-project/docling`).
 - Root `config.yaml` selects provider/model; it is loaded and validated against
   the dataclass schema by `config.py` at startup.
 

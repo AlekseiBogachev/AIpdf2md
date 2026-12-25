@@ -109,3 +109,111 @@ the correct symbols (○/●/√).
 
 When in doubt, NEW is NOT better.
 """
+
+# Jev (``judge.backend: jev``) prompts. Jev answers one literal yes/no
+# question (``Noul``) and names the main defect/improvement (``Choice``);
+# each request carries a short question plus boundary descriptions of the
+# yes and no outcomes. The page text goes in the ``state`` object, not in
+# the question text.
+
+JEV_QUALITY_QUESTION = """\
+Is the Markdown text in `markdown` an acceptable conversion of PDF page \
+`page`?"""
+
+JEV_QUALITY_CRITERIA_TRUE = """\
+The text is coherent, readable, and complete for the page's main content. \
+Tables are preserved as Markdown tables with a header row, a separator row, \
+and one row per entry. Order codes are complete (not truncated or missing), \
+no codes are glued together, and no coating-marker column (○/●/√) is left \
+empty against filled siblings. The marker `<<< MIDDLE OF THE PAGE OMITTED \
+FOR LENGTH >>>` is a pipeline cut, not a defect. Minor misalignments or a \
+missing value here and there remain acceptable."""
+
+JEV_QUALITY_CRITERIA_FALSE = """\
+The text is empty, mostly garbled, obvious mojibake (a corrupted text \
+layer), or clearly missing the page's main content. Or a table collapsed \
+into a single cell or a single line, order codes are systematically \
+truncated or missing, codes are glued together in one cell, or a \
+coating-marker column is left empty against filled siblings."""
+
+JEV_QUALITY_DEFECT_QUESTION = """\
+What is the main defect of the Markdown text in `markdown`?"""
+
+JEV_QUALITY_DEFECT_CRITERIA = {
+    "none": "No defect: the conversion is acceptable.",
+    "collapsed_table": (
+        "A table collapsed into a single cell, a single line, or prose."
+    ),
+    "garbled_text": "Garbled characters or broken reading order.",
+    "missing_content": "The page's main content is missing or mostly absent.",
+    "mojibake": "Obvious mojibake from a corrupted text layer.",
+    "other": (
+        "Any other defect, e.g. glued or truncated order codes or an "
+        "untranscribed marker column."
+    ),
+}
+
+JEV_CONFIRM_QUESTION = """\
+Is the Markdown page in `markdown` genuinely broken, meaning its table \
+content is unusable?"""
+
+JEV_CONFIRM_CRITERIA_TRUE = """\
+The table collapsed into a single cell, a single line, or a run of prose; \
+order codes are systematically truncated or missing; the page is clearly a \
+product table whose table is absent entirely; or a multi-column table of \
+contents is scrambled (titles and page numbers glued into wrong cells or \
+torn apart). The signals in `heuristics` are hints, not proof."""
+
+JEV_CONFIRM_CRITERIA_FALSE = """\
+The page has only ordinary imperfections: a few empty cells, a missing \
+value here and there, sparse or misaligned columns. Its table content \
+remains usable."""
+
+JEV_CONFIRM_REASON_QUESTION = """\
+Why was the Markdown page in `markdown` flagged as broken?"""
+
+JEV_CONFIRM_REASON_CRITERIA = {
+    "broken_table": (
+        "The table collapsed into one cell or line, or the product table "
+        "is absent."
+    ),
+    "truncated_codes": ("Order codes are systematically truncated or missing."),
+    "toc_scramble": (
+        "A table of contents is scrambled: titles and page numbers are "
+        "torn apart."
+    ),
+    "other": "Any other breakage.",
+    "none": "No breakage: the page is not broken.",
+}
+
+JEV_ACCEPT_QUESTION = """\
+Is the Markdown page in `new` structurally strictly better than the \
+Markdown page in `old`?"""
+
+JEV_ACCEPT_CRITERIA_TRUE = """\
+Tables in `new` are proper Markdown tables (header, separator, one row per \
+entry), at least as good as in `old` and strictly better where `old` \
+collapsed a table. Order codes broken in `old` are complete in `new`, no \
+order code present in `old` is lost, codes glued in `old` are split into \
+separate rows, or empty marker cells in `old` are filled with the correct \
+symbols (○/●/√). No content present in `old` is lost."""
+
+JEV_ACCEPT_CRITERIA_FALSE = """\
+Any table, order-code, or marker improvement is missing, content present \
+in `old` is lost, or the two transcriptions are equivalent. When in doubt, \
+`new` is not better."""
+
+JEV_ACCEPT_IMPROVEMENT_QUESTION = """\
+What is the main structural improvement of `new` over `old`?"""
+
+JEV_ACCEPT_IMPROVEMENT_CRITERIA = {
+    "tables_better": ("Tables are proper and better structured than in `old`."),
+    "codes_complete": (
+        "Broken or glued order codes are complete and split into rows."
+    ),
+    "symbols_filled": (
+        "Empty marker cells are filled with the correct ○/●/√ symbols."
+    ),
+    "not_better": "No improvement: `old` is at least as good as `new`.",
+    "other": "Any other content-preserving improvement.",
+}

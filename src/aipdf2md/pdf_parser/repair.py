@@ -3,12 +3,13 @@
 Pages whose tables broke during conversion (collapsed tables, truncated
 or missing order codes, vanished tables) are found by the deterministic
 heuristics of :mod:`aipdf2md.pdf_parser.mdtables`, optionally confirmed
-by an LLM, re-transcribed from the source PDF with the VLM, and
-overwritten in place only when the new transcription is structurally
-better. Overwritten originals are backed up under
-``pdf_parser.repair.backup_dir``. The pass is a LangGraph ``StateGraph``
-checkpointed with ``SqliteSaver`` into ``pdf_parser.checkpoint`` (thread ids
-carry the ``repair-`` prefix), resumable with ``--resume``.
+by the judge (an LLM or Jev, see :mod:`aipdf2md.pdf_parser.judge`),
+re-transcribed from the source PDF with the VLM, and overwritten in
+place only when the new transcription is structurally better. Overwritten
+originals are backed up under ``pdf_parser.repair.backup_dir``. The pass
+is a LangGraph ``StateGraph`` checkpointed with ``SqliteSaver`` into
+``pdf_parser.checkpoint`` (thread ids carry the ``repair-`` prefix),
+resumable with ``--resume``.
 """
 
 import hashlib
@@ -19,19 +20,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import TypedDict
 
-from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from omegaconf import DictConfig, OmegaConf
-from pydantic import BaseModel, Field
 from tqdm import tqdm
 
 from aipdf2md.config import HeuristicsConfig, load_config, load_env
 from aipdf2md.data_layout import catalog_pdf_path, select_catalogs
 from aipdf2md.log import setup_logging
+from aipdf2md.pdf_parser.judge import confirm_broken, judge_repair
 from aipdf2md.pdf_parser.mdtables import analyze_page
-from aipdf2md.pdf_parser.pipeline import truncate_excerpt
-from aipdf2md.pdf_parser.prompts import CONFIRM_PROMPT, REPAIR_JUDGE_PROMPT
 from aipdf2md.pdf_parser.tools import (
     save_markdown,
     set_config,
@@ -124,24 +122,6 @@ class RepairState(TypedDict):
     manual_pages: list[int]
     error: str
     report: str
-
-
-class BrokenVerdict(BaseModel):
-    """Confirm verdict for a heuristically flagged page."""
-
-    broken: bool = Field(
-        description="Whether the page's table content is genuinely broken."
-    )
-    reason: str = Field(description="Brief justification of the verdict.")
-
-
-class AcceptVerdict(BaseModel):
-    """Old-vs-new structural comparison verdict."""
-
-    better: bool = Field(
-        description="Whether NEW is structurally strictly better than OLD."
-    )
-    reason: str = Field(description="Brief justification of the verdict.")
 
 
 _CFG: DictConfig | None = None
@@ -308,105 +288,6 @@ def manual_candidates(pages_dir: str, pages: list[int]) -> list[dict]:
                 }
             )
     return candidates
-
-
-def _make_structured_llm(cfg: DictConfig, schema: type[BaseModel]):
-    """Build a structured-output judge LLM from the configuration.
-
-    Parameters
-    ----------
-    cfg : DictConfig
-        The configuration (``judge.*`` and ``provider.*`` sections).
-    schema : type[BaseModel]
-        The pydantic model of the verdict.
-
-    Returns
-    -------
-    langchain_core.runnables.Runnable
-        The structured-output runnable.
-    """
-    return ChatOpenAI(
-        model=cfg.pdf_parser.judge.model,
-        temperature=cfg.pdf_parser.judge.temperature,
-        base_url=cfg.provider.base_url,
-        max_tokens=cfg.pdf_parser.judge.max_tokens,
-        timeout=cfg.pdf_parser.judge.timeout,
-        max_retries=cfg.pdf_parser.judge.max_retries,
-    ).with_structured_output(schema)
-
-
-def confirm_broken(
-    page_text: str,
-    triggers: list[str],
-    cfg: DictConfig,
-) -> BrokenVerdict:
-    """Confirm a flagged page as genuinely broken with an LLM judge.
-
-    Parameters
-    ----------
-    page_text : str
-        The current page content.
-    triggers : list[str]
-        The heuristic signals that flagged the page.
-    cfg : DictConfig
-        The configuration.
-
-    Returns
-    -------
-    BrokenVerdict
-        The verdict; on any LLM failure the page counts as unconfirmed
-        (left for a future run).
-    """
-    excerpt = truncate_excerpt(page_text, int(cfg.pdf_parser.judge.max_chars))
-    prompt = (
-        f"{CONFIRM_PROMPT}\n\nHeuristic signals: {', '.join(triggers)}\n"
-        f"---\n{excerpt}\n---"
-    )
-    logger.debug("confirm prompt:\n%s", prompt)
-    try:
-        verdict = _make_structured_llm(cfg, BrokenVerdict).invoke(prompt)
-    except Exception as exc:  # noqa: BLE001 - skip page on any failure
-        logger.exception("confirm call failed")
-        return BrokenVerdict(broken=False, reason=f"confirm failed: {exc}")
-    logger.info(
-        "confirm verdict: broken=%s (%s)", verdict.broken, verdict.reason
-    )
-    return verdict
-
-
-def judge_repair(
-    old_text: str, new_text: str, cfg: DictConfig
-) -> AcceptVerdict:
-    """Compare the old and new page versions with an LLM judge.
-
-    Parameters
-    ----------
-    old_text, new_text : str
-        The current page content and its VLM re-transcription.
-    cfg : DictConfig
-        The configuration.
-
-    Returns
-    -------
-    AcceptVerdict
-        The verdict; on any LLM failure the old version is kept.
-    """
-    max_chars = int(cfg.pdf_parser.judge.max_chars)
-    prompt = (
-        f"{REPAIR_JUDGE_PROMPT}\n\nOLD page:\n---\n"
-        f"{truncate_excerpt(old_text, max_chars)}\n---\n\nNEW page:\n---\n"
-        f"{truncate_excerpt(new_text, max_chars)}\n---"
-    )
-    logger.debug("repair judge prompt:\n%s", prompt)
-    try:
-        verdict = _make_structured_llm(cfg, AcceptVerdict).invoke(prompt)
-    except Exception as exc:  # noqa: BLE001 - keep original on failure
-        logger.exception("repair judge call failed")
-        return AcceptVerdict(better=False, reason=f"judge failed: {exc}")
-    logger.info(
-        "repair judge verdict: better=%s (%s)", verdict.better, verdict.reason
-    )
-    return verdict
 
 
 def backup_page(page_file: str, backup_root: str, stamp: str) -> Path:
@@ -600,7 +481,7 @@ def _node_confirm(state: RepairState) -> dict:
     ):
         # Manual pages: the user IS the confirmation. Collapsed tables:
         # a structural certainty (a single digit-dense giant cell), and
-        # an LLM verdict on a truncated excerpt only adds false alarms.
+        # a judge verdict on a truncated excerpt only adds false alarms.
         # Sparse tables: the defect mechanism is image glyphs (○/●/√)
         # invisible to text heuristics and to the text judge alike —
         # only the VLM adjudicates, and the accept gate keeps the
