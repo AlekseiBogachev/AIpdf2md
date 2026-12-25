@@ -1517,7 +1517,7 @@ def build_extract(checkpointer=None):
 
     Parameters
     ----------
-    checkpointer : langchain.checkpoint.base.BaseCheckpointSaver | None
+    checkpointer : langgraph.checkpoint.base.BaseCheckpointSaver | None
         Checkpoint saver. When None, the graph is compiled without
         persistence.
 

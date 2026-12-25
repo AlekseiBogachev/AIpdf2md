@@ -122,7 +122,8 @@ batch of documents — run through one **LangGraph `StateGraph` pipeline**:
 the file queue, the page loop and the triage chain are graph nodes, and
 the judge is used only as a *quality judge* (one verdict per candidate
 attempt; a structured-output chat LLM by default or Jev, see
-[Judge backends](#judge-backends)) and as the VLM fallback. The graph
+[Judge backends](#judge-backends)); the VLM is a separate last-resort
+fallback configured by `pdf_parser.vlm.model`. The graph
 state is **checkpointed
 between nodes** with `SqliteSaver`, so a crashed run resumes from the last
 checkpoint (see [Checkpoints & resume](#checkpoints--resume)). Each page
@@ -176,6 +177,7 @@ reused as a building block of a larger multi-agent system.
 | `aipdf2md.config` | `config.yaml` and `.env` loading (omegaconf structured config + dotenv). |
 | `aipdf2md.data_layout` | Path rules of the `data/` layout shared by all stages: catalog discovery, JSON artifact paths, source PDF path. |
 | `aipdf2md.text` | Shared text helpers: symmetric head+tail `truncate_excerpt` for judge and extraction prompts. |
+| `aipdf2md.progress` | Shared tqdm queue + item progress bars (`StageBars`) used by the `repair` and `extract` stages; rebuilt from checkpointed state on `--resume`. |
 | `aipdf2md.log` | Logging setup and CSV conversion statistics under `logs/`. |
 
 ## Checkpoints & resume
@@ -274,8 +276,9 @@ jev noul=0.04 (< 0.5); defect=missing_content (0.92); model=typesafe/jev-1.16
 ```
 
 The response's pinned model snapshot (`typesafe/jev-1.16` while the
-configured alias is `~typesafe/jev-latest`), the `noul` probability and
-the token usage are logged, and the last decision's probability and
+configured alias is `~typesafe/jev-latest`) is included in the
+verdict's deterministic reason and logged with the other verdict fields,
+and the last decision's probability and
 threshold of each page are written to `logs/conversion_stats.csv` (see
 [Logging](#logging)). Jev requests authenticate with `OPENAI_API_KEY`;
 `pdf_parser.judge.jev.base_url` is the API root that the client appends
@@ -465,17 +468,18 @@ code), written as JSONL to
 Deterministic code parses the Markdown pipe tables and the page
 context; the LLM (`json_extractor.model`) only adds semantics — one
 structured-output call per table (chunked into row ranges of
-`json_extractor.extract.max_rows_per_call` with the header repeated):
+`json_extractor.extract.max_rows_per_call` with the header repeated;
+a collapsed table is instead sent as the page's raw text through
+`PAGE_FALLBACK_PROMPT`):
 
 ```mermaid
 flowchart TD
-    START --> CARD[load_card: card file or lazy build]
-    CARD --> INIT[init_pages: table-bearing pages of the catalog]
-    INIT -->|pages| PROCESS["process_pages: pages in parallel (extract.concurrency)<br/>per page: scan → LLM per table chunk → assemble"]
-    PROCESS -->|page finished| WRITE[write_page: idempotent JSONL block + audit]
-    WRITE --> PROCESS
+    START --> INIT[init_queue: catalogs of the Markdown root]
+    INIT --> CARD[load_card: card file or lazy build]
+    CARD --> PAGES[init_pages: table-bearing pages of the catalog]
+    PAGES -->|pages| PROCESS["process_pages: pages in parallel (extract.concurrency)<br/>per page: scan → LLM per table chunk → assemble<br/>main thread writes the page block (idempotent) + audit"]
     PROCESS -->|call failure| FAIL[(failures.jsonl)]
-    INIT -->|no pages| NEXTC[next_catalog]
+    PAGES -->|no pages| NEXTC[next_catalog]
     PROCESS --> NEXTC
     NEXTC -->|more catalogs| CARD
     NEXTC --> FIN[finalize: report] --> END
@@ -489,7 +493,7 @@ processed in parallel:
 
 - `json_extractor.extract.concurrency` bounds how many table-bearing
   pages are in flight at once (`1` = sequential; the shipped config uses
-  `6`). Chunks inside one page stay sequential, so a very long table is
+  `10`). Chunks inside one page stay sequential, so a very long table is
   still one chain of calls; throughput scales across pages.
 - Each page is a LangChain `Runnable` executed through
   `Runnable.batch_as_completed` with `max_concurrency` in the run config —
@@ -766,7 +770,12 @@ must be `chat` or `jev`, `pdf_parser.judge.jev.threshold` must be in
 [0, 1], and the three keys without defaults — `pdf_parser.judge.model`
 (required only with `backend: chat`), `pdf_parser.vlm.model`, and
 `json_extractor.model` — are reported as missing. Every other key may be
-omitted and takes the default shown above.
+omitted and falls back to the schema default in `config.py`, which
+mostly matches the values shown above; note that `provider.base_url`
+defaults to `https://openrouter.ai/api/v1`, and
+`json_extractor.extract.max_context_chars` /
+`json_extractor.extract.concurrency` default to `12000` / `1`
+respectively — the shipped `config.yaml` overrides these three fields.
 
 **A note on VLM empty responses.** Reasoning-style models may spend the
 whole `max_tokens` budget on hidden reasoning and return *empty* content;

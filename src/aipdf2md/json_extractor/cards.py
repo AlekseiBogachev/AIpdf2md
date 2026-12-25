@@ -318,7 +318,8 @@ def build_card(
     pages_dir : str | Path
         Directory with the catalog's page files.
     cfg : DictConfig
-        The configuration (``extract.*`` and ``provider.*`` sections).
+        The configuration (``json_extractor.*`` and ``provider.base_url``
+        sections).
 
     Returns
     -------

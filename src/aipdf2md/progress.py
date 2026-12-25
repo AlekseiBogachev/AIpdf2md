@@ -2,9 +2,9 @@
 
 Bars are transient display objects: they are not part of the
 checkpointed pipeline state and are simply rebuilt from it, so a
-resumed run shows the correct position again. The conversion pipeline
-keeps its own bar logic in ``pdf_parser/pipeline.py`` (untouched);
-newer stages share :class:`StageBars` from this module.
+resumed run shows the correct position again. The repair and extraction
+pipelines share :class:`StageBars` from this module; the conversion
+pipeline keeps its own bar logic in ``pdf_parser/pipeline.py``.
 """
 
 from tqdm import tqdm

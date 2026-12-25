@@ -1,7 +1,7 @@
 """Tools for the AIpdf2md conversion workflow.
 
-Each function is a LangChain ``@tool`` invoked by the pipeline nodes.
-Heavy third-party imports (docling, pypdfium2) are deferred to first use.
+Each ``@tool`` function is invoked by the pipeline nodes. Heavy
+third-party imports (docling, pypdfium2) are deferred to first use.
 """
 
 import base64
@@ -161,10 +161,12 @@ def vlm_transcribe_page(pdf_path: str, page: int) -> str:
     """Rasterize a PDF page and transcribe it into Markdown with a VLM.
 
     The page image is sent to the vision-language model configured in
-    ``config.yaml`` via an OpenAI-compatible provider. If the response is
-    cut off at the output token limit (``finish_reason=length``), the
-    truncated Markdown is still returned, but a warning is printed to the
-    console and written to the log.
+    ``config.yaml`` via an OpenAI-compatible provider. An empty response
+    is retried up to ``pdf_parser.vlm.retries`` attempts in total and
+    then reported as an ``ERROR:`` message. If the response is cut off at
+    the output token limit (``finish_reason=length``), the truncated
+    Markdown is still returned, but a warning is printed to the console
+    and written to the log.
 
     Parameters
     ----------

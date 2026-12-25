@@ -5,8 +5,9 @@ The file queue, the page loop and the quality triage chain
 state is checkpointed between nodes with ``SqliteSaver``. A crashed run
 is resumed from the last checkpoint by re-invoking the graph with the
 same thread id (the ``--resume`` CLI flag). The judge (an LLM or Jev,
-see :mod:`aipdf2md.pdf_parser.judge`) is used only for quality verdicts
-and as the VLM transcription fallback.
+see :mod:`aipdf2md.pdf_parser.judge`) is used only for quality verdicts;
+the VLM transcription is a separate last-resort fallback (see
+:mod:`aipdf2md.pdf_parser.tools`).
 """
 
 import hashlib

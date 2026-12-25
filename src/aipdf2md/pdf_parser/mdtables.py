@@ -732,8 +732,9 @@ def analyze_page(
     text : str
         The full page text.
     thresholds : HeuristicsConfig | None, optional
-        Suspicion thresholds of the detector; defaults to the module
-        constants (the behavior the corpus was validated with).
+        Suspicion thresholds of the detector; None uses the defaults of
+        ``HeuristicsConfig``, which match the module constants (the
+        behavior the corpus was validated with).
 
     Returns
     -------

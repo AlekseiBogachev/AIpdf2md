@@ -231,8 +231,9 @@ def detect_candidates(
     pages_dir : str
         Directory with ``page_<NNN>.md`` files.
     thresholds : HeuristicsConfig | None, optional
-        Suspicion thresholds of the detector; defaults to the
-        ``mdtables`` module constants.
+        Suspicion thresholds of the detector; None uses the defaults of
+        ``HeuristicsConfig`` (the ``mdtables`` module constants, the
+        behavior the corpus was validated with).
 
     Returns
     -------

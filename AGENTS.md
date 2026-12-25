@@ -65,7 +65,7 @@ will feed a technologist's assistant agent. There are no tests and no CI yet.
   archived on append).
 - `src/aipdf2md/text.py` — shared text helpers (`truncate_excerpt`).
 - `src/aipdf2md/progress.py` — shared tqdm queue+page progress bars
-  (`StageBars`) used by the repair/extract/cards stages; bars are
+  (`StageBars`) used by the repair/extract stages; bars are
   transient and rebuilt from checkpointed state on `--resume`.
 - `.env` is loaded at startup with `override=True` (existing env vars are overwritten).
 - pypdf may be added ONLY if a needed operation is unsupported by docling/pypdfium2;
@@ -74,6 +74,14 @@ will feed a technologist's assistant agent. There are no tests and no CI yet.
 ## Conventions
 
 - The user may write in any language, but agents must ALWAYS think/reason in English.
+- When writing code that touches LLMs, tools or orchestration, ALWAYS
+  consult the current LangChain/LangGraph documentation first
+  (`docs-langchain` and `reference-langchain` MCP servers; Context7 for
+  other libraries) and use LangChain-native tools and abstractions
+  (`@tool`, structured output, `Runnable.bind`/`batch_as_completed`,
+  checkpointers, etc.) to the maximum extent instead of hand-rolling
+  equivalents. Pinned deps (`langchain-openai>=1.8`, `langgraph>=1.3`,
+  `langchain-typesafe>=0.1`) are newer than model training data.
 - Every data manipulation is a separate named function (within reason);
   graph nodes stay thin and may call several such functions in a row.
 - Tests and pilot runs always run on a couple of pilot documents;
@@ -124,7 +132,7 @@ will feed a technologist's assistant agent. There are no tests and no CI yet.
 
 ## Environment
 
-- `.env` provides `OPENAI_API_KEY` and HTTP(S)/ALL proxy vars. The proxy breaks `uvx`-launched processes — `opencode.jsonc` wraps the arxiv MCP server in `env -u ALL_PROXY -u all_proxy` for this reason. If a spawned tool fails on network, suspect the proxy first. Remote MCP servers (HTTPS) work through the proxy fine; only local `uvx` processes needed `ALL_PROXY` stripped.
+- `.env` provides `OPENAI_API_KEY` and HTTP(S)/ALL proxy vars. The proxy breaks `uvx`-launched processes — `.opencode/opencode.jsonc` wraps the arxiv MCP server in `env -u ALL_PROXY -u all_proxy` for this reason. If a spawned tool fails on network, suspect the proxy first. Remote MCP servers (HTTPS) work through the proxy fine; only local `uvx` processes needed `ALL_PROXY` stripped.
 
 ## Layout
 
