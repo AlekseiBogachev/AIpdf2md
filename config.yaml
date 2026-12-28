@@ -68,8 +68,8 @@ pdf_parser:                  # PDF -> Markdown stage: `aipdf2md convert` and
   ocr:
     dpi: 300                 # rasterization resolution used by docling OCR
 
-  repair:                    # the broken-page repair pass (see README
-                             # "Repairing broken pages")
+  repair:                    # the broken-page repair pass (see docs/usage.md
+                             # "Repair")
     backup_dir: data/interim/repair_backup
                              # originals of pages overwritten by repair
     confirm_with_llm: true   # LLM-confirms heuristic candidates before

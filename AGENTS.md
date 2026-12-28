@@ -88,17 +88,49 @@ will feed a technologist's assistant agent. There are no tests and no CI yet.
   processing of ALL catalogs (full cards/repair/extract batches) is
   started by the user only.
 - Docstrings use NumPy style (also enforced by ruff `D` rules).
-- Docstrings and all Markdown documentation are always written in English.
-- After ANY change to code or configuration files, ALWAYS update the
-  corresponding docstrings and the corresponding entries in README.md in the
-  same change — documentation must never drift from the actual state of the
-  project.
 - Commits are authored as `git config --local user` when set, otherwise
   `git config --global user`. If neither is set, report it and ask the user
   what to do — never choose the commit author yourself.
 - This is a standalone project. Documentation, docstrings and comments must
   NOT reference other projects. Allowed references: libraries and their
   documentation, and publications (web, arXiv).
+
+## Documentation
+
+- Docstrings and all Markdown documentation are always written in English.
+- The root `README.md` is the entry point: current capabilities, a working
+  Quickstart, CLI summary and links to the documentation. It must not become
+  a duplicate of the detailed reference documents.
+- `docs/README.md` is the documentation index. Topic ownership is fixed:
+  `usage.md` for pipeline commands, `configuration.md` for settings,
+  `data-formats.md` for artifacts and schemas, `operations.md` for runtime
+  behavior/recovery/troubleshooting, `architecture.md` for implementation
+  details and `development.md` for contributor workflows.
+- Keep one canonical section per topic. Other documents summarize it only
+  when needed and link to the canonical section instead of copying it.
+- Write for progressive disclosure: user tasks before implementation
+  details, one main idea per paragraph, neutral language and copy-safe
+  commands. Keep migration notes and internal API details out of the first
+  run path.
+- After ANY change to code or configuration files, ALWAYS update the
+  corresponding docstrings and every affected canonical document in the
+  same change. Update the root README only when its summary, Quickstart or
+  navigation is affected. Documentation must never drift from the project.
+- When moving or renaming a section, update every incoming link and the
+  documentation index in the same change. Do not leave compatibility text
+  pointing at removed README anchors.
+- All local documentation links must be relative, case-correct and point to
+  existing files. Every Markdown document linked from the root README must
+  exist in the repository; non-Markdown targets such as `config.yaml` and
+  `LICENSE.txt` must resolve as well. Use `docs/<file>.md` from the root,
+  `./<file>.md` between documents in `docs/`, and `../<file>` for root files.
+- After EVERY documentation restructuring or link edit, check all local
+  Markdown link targets and GitHub-style anchors. A file existing is not
+  enough when the link includes an anchor: the target heading must exist.
+- Validate executable examples proportionally to the change: compare YAML
+  with `config.yaml`, parse JSON examples and validate schema-backed
+  examples, and compare command/options tables with CLI help. Do not run a
+  full catalog batch merely to check documentation.
 
 ## Toolchain
 
@@ -136,7 +168,9 @@ will feed a technologist's assistant agent. There are no tests and no CI yet.
 
 ## Layout
 
-- `data/` — data processed by the workflow (gitignored `*`): `data/raw/` — source PDFs (Russian STRATEC tooling catalogs), `data/interim/` — checkpoints (`checkpoints.sqlite`, `json_extractor.sqlite`) and `repair_backup/<timestamp>/<catalog>/` backups, `data/processed/markdown/<catalog>/page_NNN.md` — converted pages, `data/processed/json/<catalog>/` — `card.json`, `records.jsonl`, `pages.jsonl`, `failures.jsonl`. `logs/` is also gitignored. See README "Data layout".
+- `data/` — data processed by the workflow (gitignored `*`): `data/raw/` — source PDFs (Russian STRATEC tooling catalogs), `data/interim/` — checkpoints (`checkpoints.sqlite`, `json_extractor.sqlite`) and `repair_backup/<timestamp>/<catalog>/` backups, `data/processed/markdown/<catalog>/page_NNN.md` — converted pages, `data/processed/json/<catalog>/` — `card.json`, `records.jsonl`, `pages.jsonl`, `failures.jsonl`. `logs/` is also gitignored. See `docs/data-formats.md`.
+- `docs/` — user, operations, data-format, architecture and development
+  documentation; `docs/README.md` is the index.
 - Source PDFs can have very complex layouts (tables, images) and corrupted text layers — don't assume plain text extraction works.
 - `tmp/` — temporary files and drafts that will NEVER be added to the repo. Do NOT inspect its contents or make notes about files from it unless the user explicitly asks.
 - `notebooks/` — for Jupyter experiments (jupyterlab is a dev dependency).
