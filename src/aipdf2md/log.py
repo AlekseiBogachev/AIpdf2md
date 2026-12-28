@@ -148,8 +148,8 @@ def log_page_stat(
         (``chat`` or ``jev``).
     judge_model : str
         Model that produced the page's verdict: ``pdf_parser.judge.model``
-        for ``chat``, or the pinned model snapshot (e.g.
-        ``typesafe/jev-1.16``) for ``jev``.
+        for ``chat``, the pinned response snapshot for a successful
+        ``jev`` call, or the configured Jev alias after a failed call.
     vlm_model : str
         Name of the vision-language model from ``config.yaml``.
     page : int

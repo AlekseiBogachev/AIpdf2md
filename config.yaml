@@ -26,8 +26,9 @@ pdf_parser:                  # PDF -> Markdown stage: `aipdf2md convert` and
                              # structured verdicts; ignored when backend
                              # is `jev`
     temperature: 0.0         # chat backend only: sampling temperature
-    max_chars: 10000         # truncation limit for texts sent to the judge;
-                             # 0 = no truncation (both backends)
+    max_chars: 10000         # source-text budget for texts sent to the judge;
+                             # the omission marker is added on top; 0 disables
+                             # truncation (both backends)
     max_tokens: 1024         # chat backend only: hard cap on the verdict
                              # generation — a runaway response dies here,
                              # not at the model's ceiling
@@ -105,19 +106,21 @@ json_extractor:              # Markdown -> JSON stage: `aipdf2md cards`,
   max_tokens: 32768          # cap on a single card/table response; reasoning
                              # models may burn 16K on thinking before emitting
   timeout: 120               # per-request timeout, seconds
-  max_retries: 0             # client-side retries (0 = fail fast; failed
-                             # tables are reprocessed with --retry-failed)
+  max_retries: 0             # client-side retries (0 = fail fast; pages with
+                             # failed chunks are reprocessed by --retry-failed)
 
   cards:                     # catalog-card building (aipdf2md cards)
-    max_context_chars: 60000 # budget for the card-building prompt; when
-                             # exceeded, every picked page is truncated to
-                             # its fair share (head+tail), never the middle
-                             # pages wholesale
+    max_context_chars: 60000 # approximate source-text budget for the card
+                             # prompt; each picked page keeps at least 200
+                             # chars, with separators and omission markers
+                             # added on top
 
   extract:                   # per-table extraction (aipdf2md extract)
     max_rows_per_call: 60    # long tables are extracted in row ranges of
                              # this size, header repeated
-    max_context_chars: 24000 # truncation limit for page context
+    max_context_chars: 24000 # source-text budget for page context and for the
+                             # full raw page in collapsed-table fallback;
+                             # omission markers are added on top
     concurrency: 10          # table-bearing pages extracted in parallel
                              # (1 = sequential); one writer thread updates
                              # the JSONL files

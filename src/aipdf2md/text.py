@@ -10,14 +10,18 @@ def truncate_excerpt(text: str, max_chars: int) -> str:
 
     Texts longer than ``max_chars`` are cut in the middle; the cut is
     marked explicitly so the judge does not treat it as missing content.
-    ``max_chars <= 0`` disables truncation.
+    ``max_chars`` is a source-text budget rather than a strict output
+    length: the marker is added in addition to the retained head and
+    tail. ``max_chars <= 0`` disables truncation.
 
     Parameters
     ----------
     text : str
         The page text to shorten.
     max_chars : int
-        Maximum excerpt length; 0 or negative disables truncation.
+        Approximate source-text budget; 0 or negative disables
+        truncation. The added omission marker is not included in this
+        budget.
 
     Returns
     -------

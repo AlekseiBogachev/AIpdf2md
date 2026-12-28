@@ -22,8 +22,10 @@ Two backends implement the contract:
   reason is built deterministically from the probability, the choice
   confidence and the pinned model snapshot.
 
-Any judge failure yields a negative verdict (unacceptable / not broken /
-not better), so the calling stage keeps its safe fallback behavior.
+Any judge invocation or response-processing failure yields a negative
+verdict (unacceptable / not broken / not better), so the calling stage
+keeps its safe fallback behavior. Configuration loading happens before
+this contract applies.
 """
 
 import logging
@@ -158,8 +160,8 @@ def judge_model_name(cfg: DictConfig) -> str:
     -------
     str
         ``pdf_parser.judge.model`` for the ``chat`` backend, or the
-        configured Jev model alias for the ``jev`` backend (the Jev
-        response's pinned snapshot is preferred where available).
+        configured Jev model alias for the ``jev`` backend. Callers
+        prefer the response's pinned snapshot after a successful call.
     """
     judge_cfg = cfg.pdf_parser.judge
     if str(judge_cfg.backend) == "jev":
@@ -336,8 +338,9 @@ def judge_quality(
     ``Choice`` defect question in one request; the verdict is
     ``noul >= judge.jev.threshold``. Texts longer than
     ``judge.max_chars`` are truncated symmetrically (head + tail);
-    ``max_chars: 0`` disables truncation. Judge failures are treated as
-    "unacceptable" so the triage chain escalates.
+    ``max_chars: 0`` disables truncation. Judge invocation and
+    response-processing failures are treated as "unacceptable" so the
+    triage chain escalates.
 
     Parameters
     ----------
@@ -381,6 +384,9 @@ def judge_quality(
             response = _make_jev_classifier(cfg).invoke(
                 {"state": state, "questions": questions}
             )
+            acceptable, reason, probability, threshold, model = (
+                _read_jev_response(response, "acceptable", "defect", cfg)
+            )
         except Exception as exc:  # noqa: BLE001 - escalate on any failure
             logger.exception("judge call failed for page %d", page)
             return QualityAssessment(
@@ -388,9 +394,6 @@ def judge_quality(
                 reason=f"judge call failed: {exc}",
                 **_jev_failure_metadata(cfg),
             )
-        acceptable, reason, probability, threshold, model = _read_jev_response(
-            response, "acceptable", "defect", cfg
-        )
         verdict = QualityAssessment(
             acceptable=acceptable,
             reason=reason,
@@ -444,8 +447,8 @@ def confirm_broken(
     Returns
     -------
     BrokenVerdict
-        The verdict; on any judge failure the page counts as unconfirmed
-        (left for a future run).
+        The verdict; on any invocation or response-processing failure
+        the page counts as unconfirmed (left for a future run).
     """
     excerpt = truncate_excerpt(page_text, int(cfg.pdf_parser.judge.max_chars))
     if str(cfg.pdf_parser.judge.backend) == "jev":
@@ -470,6 +473,9 @@ def confirm_broken(
             response = _make_jev_classifier(cfg).invoke(
                 {"state": state, "questions": questions}
             )
+            broken, reason, probability, threshold, model = _read_jev_response(
+                response, "broken", "reason", cfg
+            )
         except Exception as exc:  # noqa: BLE001 - skip page on any failure
             logger.exception("confirm call failed")
             return BrokenVerdict(
@@ -477,9 +483,6 @@ def confirm_broken(
                 reason=f"confirm failed: {exc}",
                 **_jev_failure_metadata(cfg),
             )
-        broken, reason, probability, threshold, model = _read_jev_response(
-            response, "broken", "reason", cfg
-        )
         verdict = BrokenVerdict(
             broken=broken,
             reason=reason,
@@ -525,7 +528,8 @@ def judge_repair(
     Returns
     -------
     AcceptVerdict
-        The verdict; on any judge failure the old version is kept.
+        The verdict; on any invocation or response-processing failure
+        the old version is kept.
     """
     max_chars = int(cfg.pdf_parser.judge.max_chars)
     old_excerpt = truncate_excerpt(old_text, max_chars)
@@ -554,6 +558,9 @@ def judge_repair(
             response = _make_jev_classifier(cfg).invoke(
                 {"state": state, "questions": questions}
             )
+            better, reason, probability, threshold, model = _read_jev_response(
+                response, "better", "improvement", cfg
+            )
         except Exception as exc:  # noqa: BLE001 - keep original on failure
             logger.exception("repair judge call failed")
             return AcceptVerdict(
@@ -561,9 +568,6 @@ def judge_repair(
                 reason=f"judge failed: {exc}",
                 **_jev_failure_metadata(cfg),
             )
-        better, reason, probability, threshold, model = _read_jev_response(
-            response, "better", "improvement", cfg
-        )
         verdict = AcceptVerdict(
             better=better,
             reason=reason,

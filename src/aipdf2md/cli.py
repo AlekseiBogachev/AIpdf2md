@@ -126,7 +126,8 @@ def convert(
     is_flag=True,
     default=False,
     help="Stop after detection: no LLM/VLM calls, nothing is "
-    "overwritten. The candidate list goes to the report and the log.",
+    "overwritten. Automatic detection lists candidates in the report "
+    "and log; a manual --pages list reports only their count.",
 )
 @click.option(
     "--pages",
@@ -258,7 +259,7 @@ def validate(catalog: str | None, config_path: Path | None) -> None:
     type=click.IntRange(min=1),
     default=None,
     help="Process at most this many table-bearing pages per catalog "
-    "(pilot runs).",
+    "during normal extraction (pilot runs; ignored with --retry-failed).",
 )
 @click.option(
     "--retry-failed",

@@ -279,19 +279,22 @@ def collect_card_text(pages_dir: str | Path, pages: list[int]) -> list[str]:
 
 
 def truncate_card_text(page_texts: list[str], max_chars: int) -> str:
-    """Bound the card prompt text, truncating every page fairly.
+    """Apply an approximate card-text budget, truncating pages fairly.
 
-    The pages joined with blank lines are returned unchanged when they
-    fit; otherwise each page is truncated to its fair share (head +
-    tail), so no page is dropped entirely the way a global head+tail
-    cut drops the middle pages.
+    The pages joined with blank lines are returned unchanged when their
+    source lengths fit; otherwise each page is truncated to its fair
+    share (head + tail), so no page is dropped entirely the way a global
+    head+tail cut drops the middle pages. The result can exceed
+    ``max_chars``: each page receives at least 200 source characters,
+    and joining separators and omission markers are added afterwards.
 
     Parameters
     ----------
     page_texts : list[str]
         The picked page texts.
     max_chars : int
-        Total character budget for the joined text.
+        Approximate total source-text budget, not a strict bound on the
+        joined result.
 
     Returns
     -------

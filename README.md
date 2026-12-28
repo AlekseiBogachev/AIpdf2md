@@ -82,11 +82,14 @@ or `data/interim/` is a valid starting state.
 ### File selection per stage
 
 - **`convert`** reads `<catalog>.pdf` from `pdf_parser.input_dir`. Batch
-  `--split-pages` writes `<pdf_parser.output_dir>/<catalog>/page_NNN.md`;
-  single-file modes write `<stem>.md`, `<stem>_page_<N>.md` or
-  `<stem>_pages_<S>-<E>.md` directly into `pdf_parser.output_dir`. Later
-  stages consider only immediate subdirectories of the Markdown root, so
-  those single-file outputs are ignored.
+  `--split-pages` writes `<pdf_parser.output_dir>/<catalog>/page_NNN.md`.
+  The single-file CLI requires `-i` together with `-o` and writes to that
+  explicit output path (or pages directory). The default names
+  `<stem>.md`, `<stem>_page_<N>.md` and `<stem>_pages_<S>-<E>.md` under
+  `pdf_parser.output_dir` apply to `make_output_path` and direct Python
+  calls with `output_file=None`. Later stages consider only immediate
+  subdirectories of the Markdown root, so single-file outputs outside a
+  catalog directory are ignored.
 - **`repair`** enumerates the immediate subdirectories of
   `pdf_parser.output_dir` (or one `<catalog>` with `--catalog`); the
   pages are the `page_NNN.md` files inside, and the source PDF is
@@ -189,6 +192,9 @@ by `pdf_parser.checkpoint` in `config.yaml` (default
 Every command line maps to a deterministic **thread id** — think of it as
 a save-slot name: repeating the same command targets the same slot
 (`--split-pages` included, so split and combined runs never share one).
+The id hashes the invocation's input/output/range/mode parameters, not
+`--config-path` or the configuration contents; changing only `-c`
+therefore reuses the same slot.
 
 - A normal run always starts fresh (existing output is overwritten).
 - A crashed or interrupted run (Ctrl+C, `kill -9`, power loss) is resumed
@@ -277,16 +283,19 @@ jev noul=0.04 (< 0.5); defect=missing_content (0.92); model=typesafe/jev-1.16
 
 The response's pinned model snapshot (`typesafe/jev-1.16` while the
 configured alias is `~typesafe/jev-latest`) is included in the
-verdict's deterministic reason and logged with the other verdict fields,
-and the last decision's probability and
-threshold of each page are written to `logs/conversion_stats.csv` (see
-[Logging](#logging)). Jev requests authenticate with `OPENAI_API_KEY`;
+verdict's deterministic reason and logged with the other verdict fields;
+a failed call without a snapshot uses the configured alias instead. The
+last decision's probability and threshold of each page are written to
+`logs/conversion_stats.csv` (see [Logging](#logging)). Jev requests
+authenticate with `OPENAI_API_KEY`;
 `pdf_parser.judge.jev.base_url` is the API root that the client appends
 `/v1/systemone` to — RouterAI uses `https://routerai.ru/api`
 (`provider.base_url` without `/v1`), OpenRouter uses
-`https://openrouter.ai/api`. Any judge failure (timeout, HTTP error,
-malformed response) is handled like a chat-judge failure: the verdict is
-negative, so the calling stage keeps its safe fallback.
+`https://openrouter.ai/api`. Any judge invocation or response-processing
+failure (timeout, HTTP error, malformed response, missing expected
+answer ID, or unexpected answer type) is handled like a chat-judge
+failure: the verdict is negative, so the calling stage keeps its safe
+fallback. Configuration loading happens before this contract applies.
 
 ### What the judge decides at each call site
 
@@ -335,17 +344,22 @@ PDFs with the VLM:
 ```mermaid
 flowchart TD
     START --> INIT[init_queue: catalogs of pages dirs]
+    INIT -->|error / empty| FIN[finalize: report]
     INIT --> DETECT[detect: mdtables heuristics]
     DETECT -->|candidate| CONFIRM[confirm: judge verdict]
     DETECT -->|none / --detect-only| NEXTC[next_catalog]
     CONFIRM -->|broken| REPAIR[repair: VLM re-transcribe]
-    CONFIRM -->|false alarm| NEXTC
-    REPAIR --> ACCEPT{accept: old vs new}
-    ACCEPT --> REPLACE[replace: backup + overwrite in place]
-    REPLACE --> NEXTC
-    NEXTC -->|more pages| CONFIRM
+    CONFIRM -->|false alarm| PAGEN[page_next]
+    REPAIR --> ACCEPT[accept: old vs new]
+    ACCEPT --> REPLACE{replace: accepted?}
+    REPLACE -->|yes| WRITE[backup + overwrite in place]
+    REPLACE -->|not better / VLM error| KEEP[keep original]
+    WRITE --> PAGEN
+    KEEP --> PAGEN
+    PAGEN -->|more pages| CONFIRM
+    PAGEN -->|candidate list done| NEXTC
     NEXTC -->|more catalogs| DETECT
-    NEXTC --> FIN[finalize: report] --> END
+    NEXTC --> FIN --> END
 ```
 
 **Detection is deterministic** (no judge): every `page_*.md` is parsed
@@ -360,7 +374,7 @@ and scored by structural heuristics:
 | `row_width_mismatch` | Rows whose cell count differs from the header. |
 | `vanished_table` | No pipe table on a digit-dense page with catalog vocabulary (order-code headers, standards, parameter codes) — the table disappeared during conversion. |
 | `toc_scramble` | TOC-like page (a contents heading or several `●`-titles without digits) with column-scramble signatures: two page numbers glued in one cell (`038 084`), page numbers dumped as bare-number lines, or `●`-titles detached from their numbers. Goes through the confirm step. |
-| `multi_code_cell` | An order-code cell contains multiple codes glued together (e.g. `TT-NR200.060.R005 TT-NR200.060.R010`) — a rowspan group merged by conversion. |
+| `multi_code_cell` | An order-code cell has at least two whitespace-separated parts with identical shape skeletons (typically glued codes from a merged rowspan group). The parts are compared with one another, not with the column's modal shape. |
 | `multi_value_cell` | ≥2 rows contain multi-number cells in the same column (e.g. `0.1 0.05`, `20 22`) — rowspan values that should have been split. |
 | `sparse_table` | Table (≥5 rows) with ≥30% empty cells AND at least one fully-empty column — image-glyph markers (○/●/√) that were not transcribed. Skips the confirm step. |
 
@@ -373,7 +387,8 @@ judge alike).
 
 The order-code column is found by header keywords (`артикул`, `код для
 заказа`, `код заказа`, `обозначение`, and English counterparts); with
-duplicated multi-level headers the least-empty matching column wins.
+duplicated multi-level headers the matching column with the lowest
+empty-cell rate wins.
 
 **Confirm.** Heuristics deliberately over-report, so each candidate is
 verified by the judge (`{broken, reason}` — a chat LLM or Jev, see
@@ -395,8 +410,10 @@ Overwritten originals are backed up to
 The pass is checkpointed into `pdf_parser.checkpoint` (thread ids carry the
 `repair-` prefix) and resumes with `--resume`, like the conversion. A
 tqdm progress bar (catalogs + candidate pages) and status narration
-show the run's decisions live. Start with a dry run — the candidate
-list costs no judge or VLM calls:
+show the run's decisions live. Start with a dry run — automatic
+detection lists the suspects and costs no judge or VLM calls. Combining
+`--detect-only` with a manual `--pages` list reports only the candidate
+count:
 
 ```sh
 uv run aipdf2md repair --detect-only        # list suspects, touch nothing
@@ -451,7 +468,10 @@ pages. The manufacturer is normalized to a canonical uppercase register
 at build time (a case-insensitive brand map, e.g. `Tactic` → `TACTIC`;
 unknown brands pass through as-is with a logged warning). Existing
 cards are kept unless `--force` is given; the extraction pipeline
-lazily rebuilds missing cards with the same builder.
+lazily rebuilds missing cards with the same builder. If that lazy build
+or save fails, extraction warns and continues with an empty card; the
+manufacturer then falls back to a brand inferred from the catalog
+directory name or `"unknown"`.
 
 ```sh
 uv run aipdf2md cards                    # build every missing card
@@ -462,15 +482,19 @@ uv run aipdf2md cards --force            # rebuild all cards from scratch
 ## JSON extraction
 
 The extraction stage turns the converted catalogs into structured
-records — one record per tooling position (per table row with an order
-code), written as JSONL to
+records — normally one record per tooling position, but the source
+entity can also be a transposed-table column, a cutting-conditions row
+without an order code, or one of several items split from a glued
+source cell. Records are written as JSONL to
 `<json_extractor.output_dir>/<catalog>/records.jsonl`.
 Deterministic code parses the Markdown pipe tables and the page
 context; the LLM (`json_extractor.model`) only adds semantics — one
 structured-output call per table (chunked into row ranges of
 `json_extractor.extract.max_rows_per_call` with the header repeated;
 a collapsed table is instead sent as the page's raw text through
-`PAGE_FALLBACK_PROMPT`):
+`PAGE_FALLBACK_PROMPT`). Header-only tables have no body rows to
+extract: they are skipped without an LLM call and recorded explicitly
+as `kind: "empty"` in the page audit.
 
 ```mermaid
 flowchart TD
@@ -514,9 +538,12 @@ processed in parallel:
   on `--resume` (idempotent block writes prevent duplicates; the cost is
   repeated LLM calls for the pages finished after the last checkpoint).
   The page results written before the interruption stay in the JSONL
-  files; `--catalog` or `--limit` narrows the recovery scope for very
-  large catalogs. The checkpoint DB is single-writer — run one `extract`
-  process per `json_extractor.checkpoint` at a time.
+  files. Repeat the original command with `--resume`: changing
+  `--catalog` or `--limit` selects a different checkpoint thread rather
+  than narrowing the interrupted run. For a separately scoped recovery,
+  start a fresh run with those options. The checkpoint DB is
+  single-writer — run one `extract` process per
+  `json_extractor.checkpoint` at a time.
 - Because the state schema changed with parallel extraction, checkpoint
   threads created by the older per-page-node graph are not resumable;
   start a fresh `extract` (or delete
@@ -544,6 +571,7 @@ hallucinates one, e.g. from a column letter).
   "tool_type": "метчик машинный",
   "operation": "нарезание резьбы в глухих отверстиях",
   "series": "PM81",
+  "designation": "Метчики для глухих отверстий M2-M10 DIN 371",
   "standard": "DIN 371",
   "tool_material": "HSSE-Co",
   "workpiece_materials": ["P1-P2", "P3-P4", "M1-M3"],
@@ -565,28 +593,35 @@ these catalogs (`2,000` → `2.0`), thousands are spaced (`4 000` →
 `4000`), numeric ranges become `[lo, hi]` (`10–20` → `[10, 20]`),
 anything else stays a verbatim string (`M2-M10`, `12/3`, `●`); units
 come from the headers (`Размеры (мм) - A` → name `A`, unit `mm`).
-Material-groups tables merge into the page's `workpiece_materials`;
-cutting-conditions tables yield their own typed records and a short
-summary string on matching tool records.
+Material-groups tables merge into the `workpiece_materials` of the
+page's `tool` records; cutting-conditions tables yield their own typed
+records and a short summary string on matching tool records.
 
 Failure policy mirrors the conversion: a failed LLM call never kills
 the run — the chunk lands in
-`<json_extractor.output_dir>/<catalog>/failures.jsonl` and is
-reprocessed with `--retry-failed`. Every page is also audited in
-`<json_extractor.output_dir>/<catalog>/pages.jsonl` (table kinds,
-record counts) for the coverage cross-check of `aipdf2md validate`. The
-graph is checkpointed into `json_extractor.checkpoint` (thread ids carry
-the `extract-` prefix);
-`--resume` repeats the same command. A tqdm progress bar (catalogs +
-pages) and status narration show the run live. Start with a pilot:
+`<json_extractor.output_dir>/<catalog>/failures.jsonl`.
+`--retry-failed` selects every page present in that file and reprocesses
+all chunks on those pages. Every page is also audited in
+`<json_extractor.output_dir>/<catalog>/pages.jsonl` (per-chunk table
+kinds, explicit `empty` table entries and record counts) for the
+coverage cross-check of `aipdf2md validate`. Legacy audit lines with an
+empty `tables` list remain accepted for header-only pages. The graph is
+checkpointed into `json_extractor.checkpoint` (thread ids carry the
+`extract-` prefix). Catalog, limit and retry mode define the thread id;
+`config_path` and configuration contents do not. `--resume` repeats the
+same command. A tqdm progress bar (catalogs + pages) and status
+narration show the run live. Start with a pilot:
 
 ```sh
 uv run aipdf2md extract --catalog stratec-gesac-razvertki-2025 --limit 5
 uv run aipdf2md extract --catalog stratec-tactic-metchiki-2026
 uv run aipdf2md extract                      # all catalogs
-uv run aipdf2md extract --retry-failed       # reprocess failed chunks
+uv run aipdf2md extract --retry-failed       # reprocess pages containing failed chunks
 uv run aipdf2md extract --resume             # continue an interrupted run
 ```
+
+`--limit` applies only to normal extraction and is ignored with
+`--retry-failed`.
 
 ## Validating JSONL
 
@@ -597,14 +632,18 @@ directories for the coverage re-scan) and `json_extractor.output_dir`
 (one JSON directory per catalog). Per catalog it checks
 `<json_extractor.output_dir>/<catalog>/records.jsonl`:
 
-- **per line**: parses and validates against the `ToolRecord` schema;
-- **cross-record**: duplicate `id`s, empty `article`s, `tool` records
-  with null `tool_type`/`operation`, parameter values outside the
-  `number | string | [min, max]` domain;
+- **per line**: parses and validates against the `ToolRecord` schema,
+  including the `number | string | [min, max]` parameter domain;
+- **per record**: empty `article`s and `tool` records with null
+  `tool_type`/`operation`;
+- **cross-record**: duplicate `id`s;
 - **coverage**: the catalog is re-scanned with `mdtables` and compared
-  against the records, `failures.jsonl` and the `pages.jsonl` audit —
-  table-bearing pages with zero records and no legitimate explanation
-  (all tables classified `toc`/`material_groups`/`other`) are listed.
+  against the records, `failures.jsonl` and the `pages.jsonl` audit.
+  Table-bearing pages with zero records, no failure and no legitimate
+  explanation are listed. `toc`, `material_groups`, `other` and `empty`
+  are explained no-record kinds. Header-only tables are marked `empty`
+  without an LLM call; legacy audit lines with no table-kind entries
+  remain accepted.
 
 Hard failures (unparseable line, schema/domain violation, duplicate
 id) set a **non-zero exit code**; soft findings are report-only.
@@ -685,8 +724,9 @@ pdf_parser:                  # PDF -> Markdown stage: `aipdf2md convert` and
                              # structured verdicts; ignored when backend
                              # is `jev`
     temperature: 0.0         # chat backend only: sampling temperature
-    max_chars: 10000         # truncation limit for texts sent to the judge;
-                             # 0 = no truncation (both backends)
+    max_chars: 10000         # source-text budget for texts sent to the judge;
+                             # the omission marker is added on top; 0 disables
+                             # truncation (both backends)
     max_tokens: 1024         # chat backend only: hard cap on the verdict
                              # generation
     timeout: 120             # per-request timeout, seconds (both backends)
@@ -745,14 +785,20 @@ json_extractor:              # Markdown -> JSON stage: `aipdf2md cards`,
   temperature: 0.0
   max_tokens: 32768          # cap on a single card/table response
   timeout: 120               # per-request timeout, seconds
-  max_retries: 0             # client-side retries (0 = fail fast)
+  max_retries: 0             # client-side retries (0 = fail fast; pages with
+                             # failed chunks are reprocessed by --retry-failed)
 
   cards:                     # catalog-card building (aipdf2md cards)
-    max_context_chars: 60000 # budget for the card-building prompt
+    max_context_chars: 60000 # approximate source-text budget for the card
+                             # prompt; each picked page keeps at least 200
+                             # chars, with separators and omission markers
+                             # added on top
 
   extract:                   # per-table extraction (aipdf2md extract)
     max_rows_per_call: 60    # long tables are extracted in row ranges
-    max_context_chars: 24000 # truncation limit for page context
+    max_context_chars: 24000 # source-text budget for page context and for the
+                             # full raw page in collapsed-table fallback;
+                             # omission markers are added on top
     concurrency: 10          # table-bearing pages extracted in parallel
                              # (1 = sequential); one writer thread updates
                              # the JSONL files
@@ -786,9 +832,11 @@ total) and then marks the page
 `failed` (an `*ERROR: ...*` placeholder is written, the run continues).
 Each VLM call logs its `finish_reason` — if you see empty responses with
 `finish_reason=length`, increase `pdf_parser.vlm.max_tokens` or switch `pdf_parser.vlm.model`
-to a non-reasoning vision model. A page that fails every method lands in
-the report's "Failed pages" list and can be re-converted later with a
-single-file run over just those pages.
+to a non-reasoning vision model. A page that fails every method appears
+in the single-file report's "Failed pages" list and can be re-converted
+later with a single-file run over just those pages. Batch reports
+contain only per-file outcomes; consult the log and CSV statistics for
+page details.
 
 **A note on truncated VLM responses.** If a response is cut off at the
 output token limit (`finish_reason=length`), the truncated Markdown is
@@ -817,7 +865,7 @@ statistics file `logs/conversion_stats.csv`:
 |---|---|
 | `file` | Name of the processed PDF file. |
 | `judge_backend` | Active judge backend (`pdf_parser.judge.backend`): `chat` or `jev`. |
-| `judge_model` | Model that produced the verdict: `pdf_parser.judge.model` for `chat`, or the pinned Jev snapshot from the response (e.g. `typesafe/jev-1.16`) for `jev`. |
+| `judge_model` | Model associated with the verdict: `pdf_parser.judge.model` for `chat`; for `jev`, the pinned response snapshot after a successful call or the configured alias after a failed call. |
 | `vlm_model` | VLM from `config.yaml` (`pdf_parser.vlm.model`). |
 | `page` | Absolute 1-based page number. |
 | `method` | Method the page finished with: `parsing` (docling), `ocr` (docling+OCR), `vlm`, or `failed` (no method produced an acceptable result). |
@@ -861,8 +909,9 @@ plain `aipdf2md` was used before).
 | Alternative config file | `uv run aipdf2md convert -c configs/experiment.yaml` |
 | LangSmith tracing | `LANGSMITH_TRACING=true LANGSMITH_API_KEY=... uv run aipdf2md convert` |
 
-Batch mode details: results go to `pdf_parser.output_dir`; two progress bars
-(file queue + pages of the current file); files failing inspection are
+Batch mode details: results go to `pdf_parser.output_dir`; up to two
+progress bars are shown (the file queue when more than one PDF is
+queued, plus pages of the current file); files failing inspection are
 skipped with a warning. `--start`/`--end` are 1-based and inclusive; each
 may be used independently. Without `-i`, the `-o`, `-s` and `-e` options
 are ignored (a warning is printed); `--split-pages` applies to every file
@@ -888,9 +937,10 @@ untouched.
 
 Each page is appended to the output file right after conversion, so an
 interrupted run keeps all finished pages. A tqdm progress bar and status
-narration (in English) show the triage decisions live; the final report
-lists the output path and the conversion method used per page (docling,
-docling+OCR, VLM, or VLM (failed)).
+narration (in English) show the triage decisions live. A single-file
+final report lists the output path and conversion method per page
+(docling, docling+OCR, VLM, or VLM (failed)); a batch report contains
+only the per-file outcomes.
 
 ## Repository layout
 

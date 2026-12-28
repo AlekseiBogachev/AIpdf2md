@@ -790,14 +790,20 @@ def run(
         catalog under ``pdf_parser.output_dir``.
     detect_only : bool, optional
         Stop after detection: no confirm/VLM calls, nothing is
-        overwritten. The candidate list goes to the report and the log.
+        overwritten. Automatic detection puts the detailed candidate
+        list in the report and log; a manual ``pages`` list produces
+        only the candidate count.
     pages : list[int] | None, optional
-        Manually requested page numbers (requires ``catalog``): detection
-        and the confirm step are skipped — the user is the confirmation.
+        Manually requested page numbers: detection and the confirm step
+        are skipped — the user is the confirmation. The CLI requires
+        ``catalog``; a direct call without it applies the list in every
+        selected catalog.
     config_path : str | Path | None, optional
         Explicit path to ``config.yaml``.
     resume : bool, optional
         Continue from the last checkpoint of this invocation's thread.
+        The id hashes catalog/detect-only/pages, not ``config_path`` or
+        configuration contents.
 
     Returns
     -------

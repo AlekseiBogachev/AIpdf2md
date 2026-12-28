@@ -277,7 +277,7 @@ def find_code_column(table: PipeTable) -> int | None:
 
     Multi-level headers may duplicate the keyword into several columns
     (e.g. an empty ``Код для заказа`` next to ``Размеры (мм) - Код для
-    заказа``); the column with the fewest empty cells wins.
+    заказа``); the column with the lowest empty-cell rate wins.
 
     Parameters
     ----------
@@ -446,8 +446,9 @@ def shape_outliers(table: PipeTable, column: int) -> list[int]:
     Returns
     -------
     list[int]
-        The 0-based row indices of the outliers (empty when the column
-        is homogeneous or has too few values).
+        The 0-based indices in the filtered sequence of non-empty column
+        values (empty when the column is homogeneous or has too few
+        values). These are not necessarily indices into ``table.rows``.
     """
     values = [v for v in _column_values(table, column) if v]
     if len(values) < 3:
@@ -569,8 +570,8 @@ def toc_scramble(
     signatures: cells gluing two page numbers (``038 084``), page
     numbers dumped as bare-number lines, or ``●``-terminated section
     titles detached from their page numbers. Fires only when the TOC
-    gate also holds; goes through the judge confirm like the other
-    non-collapsed triggers.
+    gate also holds; goes through the judge confirm, as do most triggers
+    except manual lists, collapsed tables and sparse tables.
 
     Parameters
     ----------
@@ -611,9 +612,10 @@ def multi_code_cell(table: PipeTable, column: int) -> bool:
     """Check whether the order-code column contains multi-code cells.
 
     A rowspan group glued by conversion produces cells like
-    ``TT-NR200.060.R005 TT-NR200.060.R010`` — multiple codes in one cell
-    separated by whitespace, all sharing the column's shape skeleton
-    (same code family).
+    ``TT-NR200.060.R005 TT-NR200.060.R010``. The heuristic checks that a
+    cell has at least two whitespace-separated parts and that their
+    shape skeletons equal one another; it does not compare them with a
+    modal skeleton of the column or validate them as order codes.
 
     Parameters
     ----------
@@ -625,8 +627,8 @@ def multi_code_cell(table: PipeTable, column: int) -> bool:
     Returns
     -------
     bool
-        True when at least one cell contains two or more code-shaped
-        parts.
+        True when at least one cell contains two or more parts with the
+        same shape skeleton.
     """
     values = [v for v in _column_values(table, column) if v]
     for value in values:

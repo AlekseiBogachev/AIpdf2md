@@ -1,17 +1,20 @@
 """Validation of the extraction JSONL output (``aipdf2md validate``).
 
-Three check families per catalog:
+The checks cover:
 
 - per-line validation: every line of
   ``<json_extractor.output_dir>/<catalog>/records.jsonl`` parses and
-  validates against :class:`~aipdf2md.json_extractor.schema.ToolRecord`;
-- cross-record checks: duplicate ids, empty articles, ``tool`` records
-  with null ``tool_type``/``operation``, parameter value domain
-  (a list value must be a ``[min, max]`` pair);
+  validates against :class:`~aipdf2md.json_extractor.schema.ToolRecord`,
+  including the parameter value domain (a list must be a numeric
+  ``[min, max]`` pair);
+- per-record semantic checks: empty articles and ``tool`` records with
+  null ``tool_type``/``operation``;
+- cross-record checks: duplicate ids;
 - coverage cross-check: the catalog is re-scanned with ``mdtables`` and
   compared against the records, the failures file and the per-page
   audit — table-bearing pages with zero records and no legitimate
-  explanation are listed.
+  explanation are listed. Header-only tables carry the explained kind
+  ``empty``; legacy empty audit lists remain accepted for compatibility.
 
 Hard failures (unparseable line, schema/domain violation, duplicate
 id) produce a non-zero exit code, so the command gates DB loads; soft
@@ -37,7 +40,7 @@ from aipdf2md.log import setup_logging
 logger = logging.getLogger(__name__)
 
 #: Audit table kinds that legitimately produce no records.
-_EXPLAINED_KINDS = {"toc", "material_groups", "other"}
+_EXPLAINED_KINDS = {"toc", "material_groups", "other", "empty"}
 
 #: Cap on individually listed findings per family per catalog.
 _LIST_CAP = 50
@@ -141,6 +144,8 @@ def check_coverage(catalog: dict) -> list[str]:
             )
             continue
         kinds = {table["kind"] for table in entry["tables"]}
+        # An empty set also accepts legacy audits written before
+        # header-only tables received an explicit ``empty`` entry.
         if entry["records"] == 0 and not kinds <= _EXPLAINED_KINDS:
             findings.append(
                 f"page {page}: zero records but table kinds are {sorted(kinds)}"

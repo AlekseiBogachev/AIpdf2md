@@ -87,8 +87,9 @@ class PipelineState(TypedDict):
     judge_threshold : float | None
         Jev threshold the decision used (``None`` for the chat backend).
     judge_model : str | None
-        Judge model that produced the last verdict (pinned Jev snapshot
-        where available).
+        Judge model associated with the last verdict: the chat model,
+        pinned Jev snapshot on success, or configured Jev alias on
+        failure.
     methods : dict[int, str]
         Accumulated page -> method mapping for the report.
     outcomes : list[str]
@@ -898,17 +899,23 @@ def run(
         Output Markdown path for single-file mode. When omitted, the path
         is derived from ``pdf_parser.output_dir``.
     start : int | None, optional
-        1-based first page (single-file mode). Defaults to the first page.
+        1-based first page. The CLI accepts this only in single-file
+        mode; a direct batch call applies it to every file. Defaults to
+        the first page.
     end : int | None, optional
-        1-based last page (single-file mode). Defaults to the last page.
+        1-based last page. The CLI accepts this only in single-file
+        mode; a direct batch call applies it to every file. Defaults to
+        the last page.
     config_path : str | Path | None, optional
         Explicit path to ``config.yaml``.
     resume : bool, optional
         Continue from the last checkpoint of this invocation's thread.
         Every invocation has a deterministic thread id derived from its
-        parameters, so a crashed run is resumed by repeating the same
-        command with ``--resume``. Without ``--resume`` the run always
-        starts fresh (existing output is overwritten).
+        input/output/range/split parameters, so a crashed run is resumed
+        by repeating the same command with ``--resume``. The config path
+        and configuration contents are not part of the id. Without
+        ``--resume`` the run always starts fresh (existing output is
+        overwritten).
     split_pages : bool, optional
         Write each converted page to its own Markdown file instead of
         appending all pages to one output file. ``output_file`` then

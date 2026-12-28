@@ -9,7 +9,9 @@ per-page block writes; failed LLM calls land in
 ``<json_extractor.output_dir>/<catalog>/failures.jsonl``
 (``--retry-failed`` reprocesses exactly those pages); a per-page audit
 trail goes to ``<json_extractor.output_dir>/<catalog>/pages.jsonl`` for
-the coverage cross-check of ``aipdf2md validate``.
+the coverage cross-check of ``aipdf2md validate``. Header-only tables
+are not sent to the LLM: they produce explicit ``empty`` audit entries,
+which legitimately explain why a table-bearing page has no records.
 
 Pages of a catalog are independent and extracted in parallel: each page
 is a LangChain ``Runnable`` executed through
@@ -145,7 +147,8 @@ class ExtractState(TypedDict):
     catalog_filter : str | None
         Optional single-catalog restriction.
     limit : int | None
-        Optional cap on processed pages per catalog.
+        Optional cap on processed pages per catalog in normal extraction;
+        ignored in retry-failed mode.
     retry_failed : bool
         Process only the pages listed in the failures files.
     error : str
@@ -440,6 +443,33 @@ def build_chunks(page_text: str, max_rows: int) -> list[dict]:
                 }
             )
     return chunks
+
+
+def empty_table_audits(page_text: str) -> list[dict]:
+    """Build audit entries for header-only tables skipped by extraction.
+
+    Non-collapsed tables without body rows need no LLM call and
+    legitimately produce no records. They are recorded explicitly as
+    ``empty`` so the coverage check does not have to infer this from an
+    empty audit list. Collapsed tables follow the fallback-chunk path in
+    :func:`build_chunks` and are not included here.
+
+    Parameters
+    ----------
+    page_text : str
+        The full page text.
+
+    Returns
+    -------
+    list[dict]
+        ``{"index": table_index, "kind": "empty"}`` entries in source
+        table order.
+    """
+    return [
+        {"index": table.index, "kind": "empty"}
+        for table in find_tables(page_text)
+        if not is_collapsed_table(table) and not table.rows
+    ]
 
 
 def match_series(card: CatalogCard, page_text: str) -> list[str]:
@@ -845,7 +875,7 @@ def scan_page(
     -------
     dict
         ``page``, ``page_file_name``, ``page_text``, ``blocks``,
-        ``page_context`` and ``page_series``.
+        ``empty_tables``, ``page_context`` and ``page_series``.
     """
     page_file = page_file_for(catalog["pages_dir"], page)
     page_text = page_file.read_text(encoding="utf-8")
@@ -856,6 +886,7 @@ def scan_page(
         "blocks": build_chunks(
             page_text, int(cfg.json_extractor.extract.max_rows_per_call)
         ),
+        "empty_tables": empty_table_audits(page_text),
         "page_context": truncate_excerpt(
             strip_tables(page_text),
             int(cfg.json_extractor.extract.max_context_chars),
@@ -1053,7 +1084,8 @@ def extract_page_blocks(
     -------
     dict
         ``records``, ``materials``, ``conditions``, ``failures`` and
-        ``table_kinds`` (per-table audit entries).
+        ``table_kinds`` (per-chunk entries plus per-table ``empty``
+        entries, sorted by table index).
     """
     slice_json = json.dumps(
         card_slice(card, scan["page_text"]), ensure_ascii=False
@@ -1062,7 +1094,7 @@ def extract_page_blocks(
     materials: list[str] = []
     conditions: list[dict] = []
     failures: list[dict] = []
-    table_kinds: list[dict] = []
+    table_kinds: list[dict] = list(scan.get("empty_tables", []))
     for block in scan["blocks"]:
         extraction, failure = extract_block(
             block, scan=scan, catalog=catalog, slice_json=slice_json, cfg=cfg
@@ -1084,6 +1116,7 @@ def extract_page_blocks(
         if block_materials:
             materials = sorted({*materials, *block_materials})
         conditions.extend(block_conditions)
+    table_kinds.sort(key=lambda entry: entry["index"])
     return {
         "records": records,
         "materials": materials,
@@ -1152,8 +1185,8 @@ def process_page(task: dict) -> dict:
     Returns
     -------
     dict
-        ``page``, ``records``, ``failures`` and ``tables`` (per-table
-        audit entries).
+        ``page``, ``records``, ``failures`` and ``tables`` (per-chunk
+        audit entries plus per-table ``empty`` entries).
     """
     cfg = _cfg()
     catalog = task["catalog"]
@@ -1186,7 +1219,8 @@ def audit_line(
     page : int
         Page number.
     tables : list[dict]
-        Per-table audit entries of the page.
+        Per-chunk audit entries of the page, plus per-table ``empty``
+        entries for header-only tables.
     records : int
         Number of records written for the page.
     failed_chunks : int
@@ -1568,7 +1602,8 @@ def _thread_id(
     catalog_filter : str | None
         Single-catalog restriction.
     limit : int | None
-        Page cap per catalog.
+        Normal-extraction page cap per catalog; ignored in retry-failed
+        mode.
     retry_failed : bool
         Retry-failed mode.
 
@@ -1602,8 +1637,8 @@ def run(
     catalog : str | None, optional
         Restrict the run to one catalog name.
     limit : int | None, optional
-        Process at most this many table-bearing pages per catalog
-        (pilot runs).
+        Process at most this many table-bearing pages per catalog during
+        normal extraction (pilot runs). Ignored with ``retry_failed``.
     retry_failed : bool, optional
         Reprocess only the pages listed in the catalogs' failures
         files.
@@ -1611,6 +1646,8 @@ def run(
         Explicit path to ``config.yaml``.
     resume : bool, optional
         Continue from the last checkpoint of this invocation's thread.
+        Catalog, limit and retry mode define the id; ``config_path`` and
+        configuration contents do not.
 
     Returns
     -------
