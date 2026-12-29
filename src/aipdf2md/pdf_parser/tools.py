@@ -1,7 +1,7 @@
 """Tools for the AIpdf2md conversion workflow.
 
-Each function is a LangChain ``@tool`` invoked by the pipeline nodes.
-Heavy third-party imports (docling, pypdfium2) are deferred to first use.
+Each ``@tool`` function is invoked by the pipeline nodes. Heavy
+third-party imports (docling, pypdfium2) are deferred to first use.
 """
 
 import base64
@@ -16,7 +16,7 @@ from omegaconf import DictConfig
 from tqdm import tqdm
 
 from aipdf2md.config import load_config
-from aipdf2md.prompts import VLM_PROMPT
+from aipdf2md.pdf_parser.prompts import VLM_PROMPT
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +73,7 @@ def _get_converter(use_ocr: bool):
 
         options = PdfPipelineOptions(do_ocr=use_ocr)
         if use_ocr:
-            options.images_scale = _cfg().ocr.dpi / 72
+            options.images_scale = _cfg().pdf_parser.ocr.dpi / 72
         _CONVERTERS[use_ocr] = DocumentConverter(
             format_options={
                 InputFormat.PDF: PdfFormatOption(pipeline_options=options)
@@ -161,10 +161,12 @@ def vlm_transcribe_page(pdf_path: str, page: int) -> str:
     """Rasterize a PDF page and transcribe it into Markdown with a VLM.
 
     The page image is sent to the vision-language model configured in
-    ``config.yaml`` via an OpenAI-compatible provider. If the response is
-    cut off at the output token limit (``finish_reason=length``), the
-    truncated Markdown is still returned, but a warning is printed to the
-    console and written to the log.
+    ``config.yaml`` via an OpenAI-compatible provider. An empty response
+    is retried up to ``pdf_parser.vlm.retries`` attempts in total and
+    then reported as an ``ERROR:`` message. If the response is cut off at
+    the output token limit (``finish_reason=length``), the truncated
+    Markdown is still returned, but a warning is printed to the console
+    and written to the log.
 
     Parameters
     ----------
@@ -187,7 +189,7 @@ def vlm_transcribe_page(pdf_path: str, page: int) -> str:
     cfg = _cfg()
     try:
         with pdfium.PdfDocument(str(pdf_path)) as pdf:
-            bitmap = pdf[page - 1].render(scale=cfg.vlm.dpi / 72)
+            bitmap = pdf[page - 1].render(scale=cfg.pdf_parser.vlm.dpi / 72)
             image = bitmap.to_pil()
     except Exception as exc:  # noqa: BLE001 - surfaced to the caller as-is
         logger.exception("vlm_transcribe_page: render failed on page %d", page)
@@ -202,9 +204,9 @@ def vlm_transcribe_page(pdf_path: str, page: int) -> str:
     from langchain_openai import ChatOpenAI
 
     vlm = ChatOpenAI(
-        model=cfg.vlm.model,
-        temperature=cfg.vlm.temperature,
-        max_tokens=cfg.vlm.max_tokens,
+        model=cfg.pdf_parser.vlm.model,
+        temperature=cfg.pdf_parser.vlm.temperature,
+        max_tokens=cfg.pdf_parser.vlm.max_tokens,
         base_url=cfg.provider.base_url,
     )
     message = HumanMessage(
@@ -216,10 +218,10 @@ def vlm_transcribe_page(pdf_path: str, page: int) -> str:
     logger.info(
         "vlm_transcribe_page: sending page %d to VLM model=%s dpi=%s",
         page,
-        cfg.vlm.model,
-        cfg.vlm.dpi,
+        cfg.pdf_parser.vlm.model,
+        cfg.pdf_parser.vlm.dpi,
     )
-    for attempt in range(1, cfg.vlm.retries + 1):
+    for attempt in range(1, cfg.pdf_parser.vlm.retries + 1):
         try:
             response = vlm.invoke([message])
         except Exception as exc:  # noqa: BLE001 - surfaced to the caller
@@ -266,7 +268,7 @@ def vlm_transcribe_page(pdf_path: str, page: int) -> str:
         )
     return (
         f"ERROR: VLM returned an empty response for page {page} "
-        f"after {cfg.vlm.retries} attempts"
+        f"after {cfg.pdf_parser.vlm.retries} attempts"
     )
 
 
@@ -290,7 +292,7 @@ def make_output_path(
     Returns
     -------
     str
-        Path under the configured ``paths.processed_dir``:
+        Path under the configured ``pdf_parser.output_dir``:
         ``<stem>.md`` for a whole document, ``<stem>_page_<N>.md`` for a
         single page and ``<stem>_pages_<S>-<E>.md`` for a page range.
     """
@@ -301,7 +303,7 @@ def make_output_path(
         name = f"{stem}_page_{start}.md"
     else:
         name = f"{stem}_pages_{start}-{end}.md"
-    output = Path(str(_cfg().paths.processed_dir)) / name
+    output = Path(str(_cfg().pdf_parser.output_dir)) / name
     logger.info("make_output_path: %s -> %s", pdf_path, output)
     return str(output)
 
@@ -318,13 +320,11 @@ def make_pages_dir(pdf_path: str) -> str:
     Returns
     -------
     str
-        Directory path under the configured ``paths.processed_dir``:
-        ``<stem>_pages``. Used in split-pages mode, where each converted
-        page is written to its own Markdown file.
+        Directory path under the configured ``pdf_parser.output_dir``:
+        ``<stem>`` (the catalog id). Used in split-pages mode, where each
+        converted page is written to its own Markdown file.
     """
-    output = (
-        Path(str(_cfg().paths.processed_dir)) / f"{Path(pdf_path).stem}_pages"
-    )
+    output = Path(str(_cfg().pdf_parser.output_dir)) / Path(pdf_path).stem
     logger.info("make_pages_dir: %s -> %s", pdf_path, output)
     return str(output)
 

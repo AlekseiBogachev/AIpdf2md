@@ -1,38 +1,132 @@
 # OpenAI-compatible provider shared by all LLM/VLM calls.
 # The API key is read from OPENAI_API_KEY (.env), never from this file.
 provider:
-  base_url: https://openrouter.ai/api/v1
+  base_url: https://routerai.ru/api/v1
+  # base_url: https://openrouter.ai/api/v1
 
-paths:
-  raw_dir: ./data/raw                          # input PDFs for batch mode
-  processed_dir: ./data/processed              # final Markdown output
-  checkpoint: data/interim/checkpoints.sqlite  # LangGraph run checkpoints
+pdf_parser:                  # PDF -> Markdown stage: `aipdf2md convert` and
+                             # `aipdf2md repair` (repair also consumes this
+                             # group's judge/vlm/input_dir/output_dir/checkpoint
+                             # in addition to its own repair.* settings)
+  input_dir: ./data/raw      # source PDFs (batch convert + repair source)
+  output_dir: ./data/processed/markdown
+                             # converted Markdown: one directory per catalog
+                             # (<output_dir>/<catalog>/page_NNN.md)
+  checkpoint: data/interim/checkpoints.sqlite
+                             # LangGraph run checkpoints (convert + repair)
 
-judge:                     # quality-judge LLM (the only LLM in the pipeline)
-  model: google/gemini-3.5-flash-lite
+  judge:                     # quality judge (conversion triage verdicts and
+                             # the repair pass's confirm/accept verdicts)
+    backend: chat            # judge backend: `chat` (structured-output LLM
+                             # configured below) or `jev` (TypeSafe Jev
+                             # decision model configured in `judge.jev`);
+                             # applies to both convert and repair
+    model: google/gemini-3.5-flash-lite
+                             # chat backend only: LLM model for the
+                             # structured verdicts; ignored when backend
+                             # is `jev`
+    temperature: 0.0         # chat backend only: sampling temperature
+    max_chars: 10000         # source-text budget for texts sent to the judge;
+                             # the omission marker is added on top; 0 disables
+                             # truncation (both backends)
+    max_tokens: 1024         # chat backend only: hard cap on the verdict
+                             # generation — a runaway response dies here,
+                             # not at the model's ceiling
+    timeout: 120             # per-request timeout, seconds (both backends)
+    max_retries: 0           # client-side retries (0 = fail fast and escalate;
+                             # both backends)
+    jev:                     # jev backend only: TypeSafe Jev decision model
+                             # answering typed questions about the page text
+                             # with a probability instead of generated text;
+                             # authenticates with OPENAI_API_KEY
+      model: "~typesafe/jev-latest"
+                             # Jev model alias: `~typesafe/jev-latest` follows
+                             # the current Jev release on RouterAI; the
+                             # response's pinned snapshot (e.g.
+                             # `typesafe/jev-1.16`) is logged and written to
+                             # the stats CSV instead
+      base_url: https://routerai.ru/api
+                             # TypeSafe API root; the client posts to
+                             # `<base_url>/v1/systemone` (= provider.base_url
+                             # without the `/v1` suffix; OpenRouter:
+                             # https://openrouter.ai/api)
+      threshold: 0.5         # verdict cut-off: noul >= threshold means "yes"
+                             # (acceptable / broken / better), below means
+                             # "no"; range [0, 1]
+
+  vlm:                       # vision model, last-resort page transcription
+                             # (conversion fallback and repair)
+    model: qwen/qwen3-vl-235b-a22b-instruct
+    temperature: 0.0
+    max_tokens: 16384        # client-side cap on output tokens (the largest
+                             # observed pages, ~25K chars, need roughly
+                             # 8-12K tokens); null = no cap (the model's own
+                             # limit applies — runaway risk)
+    dpi: 200                 # rasterization resolution for page images
+    retries: 3               # total attempts per page (1 = no retries)
+
+  ocr:
+    dpi: 300                 # rasterization resolution used by docling OCR
+
+  repair:                    # the broken-page repair pass (see docs/usage.md
+                             # "Repair")
+    backup_dir: data/interim/repair_backup
+                             # originals of pages overwritten by repair
+    confirm_with_llm: true   # LLM-confirms heuristic candidates before
+                             # spending VLM calls on them
+    heuristics:              # suspicion thresholds of the repair detector
+                             # (defaults = behavior the corpus was validated
+                             # with; tune only with an accuracy sweep)
+      collapsed_min_cell_len: 500
+      min_digit_density: 0.05
+      code_dash_rate_min: 0.5
+      page_keyword_hits_min: 2
+      toc_bullet_lines_min: 3
+      scramble_multi_number_cells_min: 2
+      scramble_bare_number_lines_min: 3
+      multi_value_rows_min: 2
+      sparse_empty_rate: 0.3
+
+json_extractor:              # Markdown -> JSON stage: `aipdf2md cards`,
+                             # `aipdf2md extract`, `aipdf2md validate`
+                             # (validate has no own settings; it reads this
+                             # group's input_dir/output_dir)
+  input_dir: ./data/processed/markdown
+                             # converted Markdown (= pdf_parser.output_dir
+                             # by default, but set independently)
+  output_dir: ./data/processed/json
+                             # per-catalog artifacts:
+                             # <output_dir>/<catalog>/{card.json,
+                             # records.jsonl,pages.jsonl,failures.jsonl}
+  checkpoint: data/interim/json_extractor.sqlite
+                             # extract run checkpoints
+
+  model: qwen/qwen3-235b-a22b-2507
   temperature: 0.0
-  max_chars: 10000         # truncation limit for texts sent to the judge;
-                           # 0 = no truncation
-  max_tokens: 1024         # hard cap on the verdict generation — a runaway
-                           # response dies here, not at the model's 128K ceiling
-  timeout: 120             # per-request timeout, seconds
-  max_retries: 0           # client-side retries (0 = fail fast and escalate)
+  max_tokens: 32768          # cap on a single card/table response; reasoning
+                             # models may burn 16K on thinking before emitting
+  timeout: 120               # per-request timeout, seconds
+  max_retries: 0             # client-side retries (0 = fail fast; pages with
+                             # failed chunks are reprocessed by --retry-failed)
 
-vlm:                       # vision model, last-resort page transcription
-  model: google/gemini-4-hydrogen
-  temperature: 0.0
-  max_tokens: 16384        # client-side cap on output tokens (the largest
-                           # observed pages, ~25K chars, need roughly
-                           # 8-12K tokens); null = no cap (the model's own
-                           # limit applies — runaway risk)
-  dpi: 200                 # rasterization resolution for page images
-  retries: 3               # total attempts per page (1 = no retries)
+  cards:                     # catalog-card building (aipdf2md cards)
+    max_context_chars: 60000 # approximate source-text budget for the card
+                             # prompt; each picked page keeps at least 200
+                             # chars, with separators and omission markers
+                             # added on top
 
-ocr:
-  dpi: 300                 # rasterization resolution used by docling OCR
+  extract:                   # per-table extraction (aipdf2md extract)
+    max_rows_per_call: 60    # long tables are extracted in row ranges of
+                             # this size, header repeated
+    max_context_chars: 24000 # source-text budget for page context and for the
+                             # full raw page in collapsed-table fallback;
+                             # omission markers are added on top
+    concurrency: 10          # table-bearing pages extracted in parallel
+                             # (1 = sequential); one writer thread updates
+                             # the JSONL files
 
 logging:
-  level: INFO              # log level for the log file
-  dir: logs                # directory for timestamped log files
-  max_bytes: 10485760      # log file rotation threshold, bytes (10 MiB)
-  backup_count: 5          # number of rotated log files to keep
+  level: INFO                # log level for the log file
+  dir: logs                  # directory for timestamped log files
+  max_bytes: 10485760        # log file rotation threshold, bytes (10 MiB)
+  backup_count: 5            # number of rotated log files to keep

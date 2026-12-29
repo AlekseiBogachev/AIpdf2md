@@ -1,341 +1,183 @@
 # AIpdf2md
 
-An LLM-powered conversion workflow that turns PDF documents into clean
-Markdown files for subsequent use in RAG systems. It is designed for
-technical documents with complex layouts (tables, images) and possibly
-corrupted text layers, such as the STRATEC tooling catalogs.
+AIpdf2md prepares technical tooling catalogs for databases and RAG systems.
+It converts complex PDF pages into Markdown, repairs broken tables and
+extracts typed tooling records as JSONL. It is designed for documents with
+tables, images and potentially corrupted text layers, such as STRATEC
+GESAC and TACTIC catalogs.
 
-The workflow processes each page through a quality triage chain and keeps
-the first acceptable result:
+The implemented pipeline produces two primary data products:
 
-1. **docling** (no OCR) — fast text-layer extraction.
-2. **docling + OCR** — for pages with a missing or broken text layer.
-3. **VLM via an OpenAI-compatible provider** — the page is rasterized and
-   transcribed by a vision-language model as a last resort.
+- per-page Markdown for subsequent RAG indexing;
+- validated, per-catalog JSONL records for a relational or NoSQL database.
 
-## Architecture
-
-The package is importable: the CLI is a thin wrapper, so every module can be
-reused as a building block of a larger multi-agent system.
-
-All conversions — a single page, a page range, a whole document, or a
-batch of documents — run through one **LangGraph `StateGraph` pipeline**:
-the file queue, the page loop and the triage chain are graph nodes, and
-the LLM is used only as a *quality judge* (a single structured-output call
-per attempt) and as the VLM fallback. The graph state is **checkpointed
-between nodes** with `SqliteSaver`, so a crashed run resumes from the last
-checkpoint (see [Checkpoints & resume](#checkpoints--resume)). Each page
-is appended to the output file right after conversion — an interrupted run
-never loses finished work (with `--split-pages`, each page is written to
-its own Markdown file instead of being appended to a single one). A tqdm
-progress bar and status narration
-show the pipeline's decisions in real time; every step is also written to
-a log file under `logs/`.
+## Pipeline
 
 ```mermaid
-flowchart TD
-    START --> INIT[init_queue: build file queue]
-    INIT -->|files found| LOAD[load_file: inspect_pdf + bounds]
-    INIT -->|error / empty| FIN[finalize: report]
-    LOAD -->|skip: warning| NEXTF[next_file]
-    LOAD -->|ok| PARSE["parse: docling, no OCR"]
-    PARSE --> JUDGE{judge: LLM verdict}
-    JUDGE -->|acceptable| SAVE["save: write page (idempotent) + CSV"]
-    JUDGE -->|reject| POCR["parse_ocr: docling + OCR"]
-    POCR --> JUDGE
-    JUDGE -->|reject again| VLM[vlm: VLM transcription]
-    VLM --> SAVE
-    SAVE -->|page <= last| PARSE
-    SAVE -->|range done| NEXTF
-    NEXTF -->|more files| LOAD
-    NEXTF -->|queue done| FIN
-    FIN --> END
+flowchart LR
+    PDF[PDF catalogs] --> CONVERT[convert: PDF to Markdown]
+    CONVERT --> REPAIR[repair: optional broken-page repair]
+    REPAIR --> CARDS[cards: catalog context]
+    CARDS --> EXTRACT[extract: Markdown to JSONL]
+    EXTRACT --> VALIDATE[validate: output gate]
 ```
 
-| Module | Responsibility |
+| Command | Purpose |
 |---|---|
-| `aipdf2md.cli` | Thin click CLI; entry point only, no business logic. |
-| `aipdf2md.pipeline` | LangGraph pipeline: `build_pipeline()` (compiled graph, embeddable as a subgraph), `run()` entry point, LLM quality judge, tqdm progress and status narration. |
-| `aipdf2md.tools` | LangChain `@tool` functions used by the pipeline; importable for multi-agent systems. |
-| `aipdf2md.prompts` | All LLM/VLM/judge prompts (English only). |
-| `aipdf2md.config` | `config.yaml` and `.env` loading (omegaconf structured config + dotenv). |
-| `aipdf2md.log` | Logging setup and CSV conversion statistics under `logs/`. |
+| `convert` | Extract pages with docling, OCR and a VLM fallback |
+| `repair` | Detect broken pages and replace them only after a better VLM re-transcription |
+| `cards` | Build reviewable manufacturer, series and units context |
+| `extract` | Create typed tooling records, audit entries and failure logs |
+| `validate` | Check schemas, record consistency and extraction coverage |
 
-## Checkpoints & resume
+## Quickstart
 
-The pipeline state (file queue, current file/page, per-page methods) is
-checkpointed **between graph nodes** into the SQLite database configured
-by `paths.checkpoint` in `config.yaml` (default
-`data/interim/checkpoints.sqlite`; package `langgraph-checkpoint-sqlite`).
-Every command line maps to a deterministic **thread id** — think of it as
-a save-slot name: repeating the same command targets the same slot
-(`--split-pages` included, so split and combined runs never share one).
+This example processes one catalog. It does not start a full batch over
+`data/raw/`.
 
-- A normal run always starts fresh (existing output is overwritten).
-- A crashed or interrupted run (Ctrl+C, `kill -9`, power loss) is resumed
-  by repeating **the same command with `--resume`**: the graph continues
-  from the last checkpoint instead of starting over. Already finished
-  pages are not re-converted (expensive VLM calls are not repeated), and
-  page writes are idempotent, so a crash mid-write never duplicates a
-  page.
-- `--resume` on a finished run prints "already finished" and changes
-  nothing.
-
-```sh
-uv run aipdf2md            # ... interrupted at file 3 of 19, page 7
-uv run aipdf2md --resume   # continues exactly from file 3, page 7
-```
-
-Inspecting stored threads (e.g. for debugging):
-
-```python
-from langgraph.checkpoint.sqlite import SqliteSaver
-
-with SqliteSaver.from_conn_string("data/interim/checkpoints.sqlite") as cp:
-    print({t.config["configurable"]["thread_id"] for t in cp.list(None)})
-```
-
-Note: the checkpoint DB is a single-writer sqlite file — run one
-`aipdf2md` process per `paths.checkpoint` at a time. Old threads accumulate
-in the DB; deleting the file (or pointing `paths.checkpoint` elsewhere)
-resets all runs.
-
-## Why LangGraph
-
-- **Crash resume for free** — super-step checkpoints + `--resume` (above).
-- **Free tracing** — set `LANGSMITH_TRACING=true` and `LANGSMITH_API_KEY`
-  and every node/LLM call is traced to
-  [LangSmith](https://docs.langchain.com/langsmith/home) (spans, prompts,
-  tokens, latency) with zero instrumentation. Off by default; note that
-  traces include page content.
-- **Time travel** — `graph.get_state_history(config)` lists every
-  checkpoint of a run; you can fork from any of them (e.g. re-run a page
-  with a different judge model).
-- **Live events** — `graph.stream()` yields an event per node: a ready
-  data source for external monitors/UIs.
-- **Composability** — `build_pipeline()` returns a standard LangChain
-  Runnable that embeds as a subgraph into a larger LangGraph multi-agent
-  system (inheriting the parent's checkpointer) or wraps into a tool for
-  another agent.
-
-### Tools
-
-| Tool | Description |
-|---|---|
-| `inspect_pdf` | Checks that the PDF exists and returns its page count (pypdfium2). |
-| `parse_page_docling` | Parses one page with docling into Markdown, with or without OCR. |
-| `vlm_transcribe_page` | Rasterizes a page (pypdfium2) and transcribes it with a VLM via an OpenAI-compatible provider. |
-| `make_output_path` | Builds the default output path under `paths.processed_dir`. |
-| `make_pages_dir` | Builds the default per-page output directory under `paths.processed_dir` for `--split-pages` batch mode. |
-| `make_page_path` | Builds the zero-padded `page_<NNN>.md` file path for one page in `--split-pages` mode. |
-| `save_markdown` | Writes or appends Markdown to a file. |
-
-## Installation
+### 1. Install
 
 Requires Python 3.12 and [uv](https://docs.astral.sh/uv/):
 
 ```sh
-git clone <repo-url> && cd AIpdf2md
+cd AIpdf2md
 uv sync
-cp .env.example .env   # then put your provider API key into .env
+cp .env.example .env
+uv run aipdf2md --help
 ```
 
-OCR uses the engine bundled with docling (RapidOCR by default); no extra
-system packages are required on a typical Linux setup.
+Put the provider API key in `.env`. OCR uses docling's bundled RapidOCR
+engine; a typical Linux installation needs no additional OCR system
+packages.
 
-## Configuration
+### 2. Check the provider configuration
 
-### `.env` (environment variables)
+The shipped [`config.yaml`](config.yaml) selects RouterAI and its configured
+model IDs. Change the endpoint or models when using another provider. The
+endpoint must support the required structured-output and vision
+capabilities, not only an OpenAI-compatible HTTP route.
 
-At the start of every run, `load_env()` loads variables from `./.env`
-(the current working directory only — no upward search). **Values from
-`.env` overwrite already exported shell variables with the same name**
-(python-dotenv `override=True`). For example, with
-`export OPENAI_API_KEY=old-key` in the shell and
-`OPENAI_API_KEY=new-key` in `.env`, the process ends up using
-`new-key`. A missing `.env` is not an error: a warning is logged and the
-existing environment is used as-is.
+See [Provider requirements](docs/configuration.md#provider-requirements)
+and [Minimal configuration](docs/configuration.md#minimal-configuration).
 
-| Variable | Description |
-|---|---|
-| `OPENAI_API_KEY` | **Required.** API key for the OpenAI-compatible provider selected by `provider.base_url`. |
-| `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | Optional proxy settings. |
+### 3. Convert one catalog into per-page Markdown
 
-### `config.yaml`
+Place the source at `data/raw/<catalog>.pdf`, then set `CATALOG` to its file
+stem. For example, `data/raw/catalog.pdf` uses `CATALOG=catalog`:
 
-The configuration is read from `./config.yaml` (current working directory)
-or from the path passed with `-c / --config-path`; if neither exists, the
-CLI exits with an error — no upward search is performed.
-
-The pipeline talks to **any OpenAI-compatible endpoint**: point
-`provider.base_url` at your provider (OpenRouter, vLLM, LM Studio,
-DeepSeek, official OpenAI, …) and put its API key into `OPENAI_API_KEY`.
-Both the judge LLM and the VLM use this endpoint.
-
-```yaml
-# OpenAI-compatible provider shared by all LLM/VLM calls.
-# The API key is read from OPENAI_API_KEY (.env), never from this file.
-provider:
-  base_url: https://openrouter.ai/api/v1
-
-paths:
-  raw_dir: ./data/raw           # input PDFs for batch mode
-  processed_dir: ./data/processed  # default output directory
-  checkpoint: data/interim/checkpoints.sqlite
-                                # SQLite DB with LangGraph run checkpoints
-                                # (see "Checkpoints & resume")
-
-judge:                   # quality-judge LLM (the only LLM in the pipeline)
-  model: google/gemini-3.5-flash-lite
-  temperature: 0.0
-  max_chars: 10000       # truncation limit for texts sent to the judge;
-                         # 0 disables truncation (the cut is marked
-                         # explicitly, the judge is told to ignore the marker)
-  max_tokens: 1024       # hard cap on the verdict generation — a runaway
-                         # response dies here instead of the model's ceiling
-  timeout: 120           # per-request timeout, seconds
-  max_retries: 0         # client-side retries (0 = fail fast and escalate)
-
-vlm:                     # the vision model used for the last-resort fallback
-  model: google/gemini-4-hydrogen
-  temperature: 0.0
-  max_tokens: 16384      # client-side cap on the response length (the
-                         # largest observed pages, ~25K chars, need roughly
-                         # 8-12K tokens); null = no cap — the model's own
-                         # output limit applies (runaway risk)
-  dpi: 200               # rasterization resolution for page images sent to the VLM
-  retries: 3             # total attempts per page on empty responses
-                         # (1 = no retries)
-
-ocr:
-  dpi: 300               # rasterization resolution used by docling OCR
-
-logging:
-  level: INFO            # log level for the log file
-  dir: logs              # directory for timestamped log files
-  max_bytes: 10485760    # log file rotation threshold, bytes (10 MiB)
-  backup_count: 5        # number of rotated log files to keep
+```sh
+CATALOG=catalog
+uv run aipdf2md convert \
+  -i "data/raw/${CATALOG}.pdf" \
+  -o "data/processed/markdown/${CATALOG}" \
+  --split-pages
 ```
 
-The keys are validated against a schema when the file is loaded: an
-unknown key (e.g. a typo) fails at startup, and the two keys without
-defaults — `judge.model` and `vlm.model` — are reported as missing. Every
-other key may be omitted and takes the default shown above.
+`--split-pages` is required for the downstream pipeline: later stages
+recognize `<catalog>/page_NNN.md` directories, not combined `.md` files in
+the Markdown root.
 
-**A note on VLM empty responses.** Reasoning-style models may spend the
-whole `max_tokens` budget on hidden reasoning and return *empty* content;
-providers can also return empty responses on cold starts or mid-stream
-failures (see, for example, the [OpenRouter error docs](https://openrouter.ai/docs/api_reference/errors-and-debugging)).
-The pipeline retries an empty VLM response (`vlm.retries` attempts in
-total) and then marks the page
-`failed` (an `*ERROR: ...*` placeholder is written, the run continues).
-Each VLM call logs its `finish_reason` — if you see empty responses with
-`finish_reason=length`, increase `vlm.max_tokens` or switch `vlm.model`
-to a non-reasoning vision model. A page that fails every method lands in
-the report's "Failed pages" list and can be re-converted later with a
-single-file run over just those pages.
+### 4. Optionally inspect and repair broken pages
 
-**A note on truncated VLM responses.** If a response is cut off at the
-output token limit (`finish_reason=length`), the truncated Markdown is
-kept as-is — the page is *not* marked failed — but a `WARNING:` is
-printed to the console and written to the log, so treat such pages as
-incomplete. If the configured `vlm.max_tokens` is too small for a page,
-raise it (or set it to `null` so the model's own output limit applies) or
-switch `vlm.model` to a vision model with a larger output limit, then
-re-run the affected files.
+Detection-only performs no judge or VLM calls and modifies no pages:
 
-### Logging
-
-Every run creates a timestamped log file under `logs/`
-(e.g. `logs/2026_12_13T01_30_00-aipdf2md.log`, rotated at
-`logging.max_bytes` × `logging.backup_count` backups — 10 MiB × 5 by
-default). It records every tool call, every LLM judge verdict and VLM
-request, and the final report. Set `logging.level: DEBUG` in `config.yaml`
-to also capture full judge prompts and converted page texts. The console
-shows only the tqdm progress bar, status narration, and warnings.
-
-In addition, every recognized page appends one row to the cumulative
-statistics file `logs/conversion_stats.csv`:
-
-| Column | Content |
-|---|---|
-| `file` | Name of the processed PDF file. |
-| `llm_model` | Judge LLM from `config.yaml` (`judge.model`). |
-| `vlm_model` | VLM from `config.yaml` (`vlm.model`). |
-| `page` | Absolute 1-based page number. |
-| `method` | Method the page finished with: `parsing` (docling), `ocr` (docling+OCR), `vlm`, or `failed` (no method produced an acceptable result). |
-| `finished_at` | Page completion timestamp, same format as the log (`2026-12-13 01:34:53,181`). |
-
-Example row:
-
-```csv
-stratec-gesac-razvertki-2025.pdf,google/gemini-3.5-flash-lite,google/gemini-4-hydrogen,7,vlm,2026-12-13 01:34:53,181
+```sh
+uv run aipdf2md repair --catalog "$CATALOG" --detect-only
 ```
 
-## Usage
+Review the report. To run the confirm/repair/accept flow:
 
-Every user scenario (all commands run from the project root):
+```sh
+uv run aipdf2md repair --catalog "$CATALOG"
+```
+
+Overwritten originals are backed up. See [Repair](docs/usage.md#repair).
+
+### 5. Build and review the catalog card
+
+```sh
+uv run aipdf2md cards --catalog "$CATALOG"
+```
+
+Review `data/processed/json/${CATALOG}/card.json` before a large extraction
+run and correct it manually if necessary. See
+[Catalog cards](docs/data-formats.md#catalog-cards).
+
+### 6. Extract and validate
+
+```sh
+uv run aipdf2md extract --catalog "$CATALOG"
+uv run aipdf2md validate --catalog "$CATALOG"
+```
+
+The main result is
+`data/processed/json/${CATALOG}/records.jsonl`. Validation schema/domain
+errors and duplicate IDs produce a non-zero exit code; coverage findings
+are report-only.
+
+For a pilot extraction, add `--limit 5`. Unprocessed table-bearing pages
+then remain a soft coverage finding until the full selected catalog is
+extracted. See [Extract](docs/usage.md#extract) and
+[Validate](docs/usage.md#validate).
+
+## CLI at a glance
+
+Run all commands from the project root. Bare `aipdf2md` prints help.
 
 | Scenario | Command |
 |---|---|
-| Batch: every PDF in `paths.raw_dir` | `uv run aipdf2md` |
-| **Resume** batch after a crash | `uv run aipdf2md --resume` |
-| Single file (`-o` required with `-i`) | `uv run aipdf2md -i data/raw/catalog.pdf -o out/catalog.md` |
-| Single file, page range | `uv run aipdf2md -i data/raw/catalog.pdf -o out/pages.md -s 3 -e 5` |
-| Single page (range of one) | `uv run aipdf2md -i data/raw/catalog.pdf -o out/page5.md -s 5 -e 5` |
-| From page 10 to the end | `uv run aipdf2md -i data/raw/catalog.pdf -o out/tail.md -s 10` |
-| First 10 pages | `uv run aipdf2md -i data/raw/catalog.pdf -o out/head.md -e 10` |
-| Resume a single-file run | `uv run aipdf2md -i data/raw/catalog.pdf -o out/catalog.md --resume` |
-| Single file, one Markdown file per page | `uv run aipdf2md -i data/raw/catalog.pdf -o out/catalog_pages --split-pages` |
-| Batch: one Markdown file per page | `uv run aipdf2md --split-pages` |
-| Resume a split run | `uv run aipdf2md -i data/raw/catalog.pdf -o out/catalog_pages --split-pages --resume` |
-| Alternative config file | `uv run aipdf2md -c configs/experiment.yaml` |
-| LangSmith tracing | `LANGSMITH_TRACING=true LANGSMITH_API_KEY=... uv run aipdf2md` |
+| Batch conversion for downstream stages | `uv run aipdf2md convert --split-pages` |
+| Resume the identical command | Add `--resume` |
+| Detect repair candidates without model calls | `uv run aipdf2md repair --detect-only` |
+| Build missing catalog cards | `uv run aipdf2md cards` |
+| Pilot one catalog | `uv run aipdf2md extract --catalog catalog --limit 5` |
+| Retry pages with failed extraction chunks | `uv run aipdf2md extract --retry-failed` |
+| Gate a database load | `uv run aipdf2md validate && echo "safe to load"` |
 
-Batch mode details: results go to `paths.processed_dir`; two progress bars
-(file queue + pages of the current file); files failing inspection are
-skipped with a warning. `--start`/`--end` are 1-based and inclusive; each
-may be used independently. Without `-i`, the `-o`, `-s` and `-e` options
-are ignored (a warning is printed); `--split-pages` applies to every file
-in the queue.
+Full command tables and option behavior are in
+[Pipeline usage](docs/usage.md).
 
-Default output naming in `paths.processed_dir`:
+## Output artifacts
 
-- whole document → `<name>.md`
-- page range → `<name>_pages_<S>-<E>.md`
-- single page → `<name>_page_<N>.md`
+Each extracted catalog has this JSON directory:
 
-With `--split-pages`, each converted page is written to its own file
-instead: `-o` names the pages directory in single-file mode (e.g.
-`out/catalog_pages/page_005.md`), and batch mode uses
-`<paths.processed_dir>/<name>_pages/page_<NNN>.md`. Page numbers are
-absolute (page 50 of the document is always `page_050.md`) and zero-padded
-to the width of the document's page count, so the files sort naturally.
-Each page file starts with the same `## Page N` heading as the combined
-output. Fresh runs never delete existing page files: pages of the
-converted range are overwritten, files outside the range are left
-untouched.
-
-Each page is appended to the output file right after conversion, so an
-interrupted run keeps all finished pages. A tqdm progress bar and status
-narration (in English) show the triage decisions live; the final report
-lists the output path and the conversion method used per page (docling,
-docling+OCR, VLM, or VLM (failed)).
-
-## Repository layout
-
+```text
+data/processed/json/<catalog>/
+├── card.json
+├── records.jsonl
+├── pages.jsonl
+└── failures.jsonl
 ```
-AIpdf2md/
-├── src/aipdf2md/       # the package: cli, pipeline, tools, prompts, config, log
-├── data/
-│   ├── raw/            # source PDFs (gitignored)
-│   ├── interim/        # intermediate files: checkpoints.sqlite (gitignored)
-│   └── processed/      # final Markdown output (gitignored)
-├── notebooks/          # Jupyter experiments
-├── logs/               # run logs (gitignored)
-├── config.yaml         # provider / paths / judge / VLM / OCR / logging
-├── .env                # secrets (gitignored), see .env.example
-├── pyproject.toml      # project metadata and dependencies (uv)
-├── requirements.txt    # pip-compatible export of the lockfile (uv export)
-└── ruff.toml           # lint + format configuration
-```
+
+- `card.json` contains catalog-level context.
+- `records.jsonl` contains typed `ToolRecord` objects.
+- `pages.jsonl` contains per-page extraction audit, including explicit
+  `empty` table entries.
+- `failures.jsonl` contains chunk or page-worker failures for retry.
+
+Schemas and examples are in [Data formats](docs/data-formats.md).
+
+## Documentation
+
+| Document | Use it for |
+|---|---|
+| [Documentation index](docs/README.md) | Reading paths and topic ownership |
+| [Pipeline usage](docs/usage.md) | All commands, options and stage behavior |
+| [Configuration](docs/configuration.md) | Environment, providers, models and every config key |
+| [Data formats](docs/data-formats.md) | Directory contracts and JSON/JSONL examples |
+| [Operations](docs/operations.md) | Resume, retries, concurrency, logs and troubleshooting |
+| [Architecture](docs/architecture.md) | Modules, graphs, judge internals and integration APIs |
+| [Development](docs/development.md) | Repository workflow, Ruff, pilot checks and doc maintenance |
+
+Common operational tasks:
+
+- [Checkpoints and resume](docs/operations.md#checkpoints-and-resume)
+- [Failures and retries](docs/operations.md#failures-and-retries)
+- [Troubleshooting](docs/operations.md#troubleshooting)
+- [Logging and tracing](docs/operations.md#logging-and-tracing)
+
+## Development and license
+
+Contributor setup and documentation checks are in
+[Development](docs/development.md). AIpdf2md is distributed under the
+[MIT License](LICENSE.txt).
